@@ -61,7 +61,7 @@ AutoTicket 是一个针对 **e家 APP** 的自动化脚本集合。通过对 APP
 | ✅ 地铁优惠券查询 | ✓     | ✗         | ✓     | 查询2/4/6元地铁券余量及详情 |
 | ✅ 实时统计       | ✓     | ✗         | ✓     | 在线人数 / 各面额抢到数     |
 | ✅ 多账号并发     | ✓     | ✗         | ✓     | 最多 3 个账号独立运行       |
-| ✅ 自动更新       | ✓     | ✗         | ✗     | 检查 GitHub 新版本          |
+| ✅ 自动更新       | ✓     | ✗         | ✗     | 应用内下载、SHA256 校验与替换重启 |
 
 ---
 
@@ -87,15 +87,15 @@ AutoTicket 是一个针对 **e家 APP** 的自动化脚本集合。通过对 APP
 #### 安装依赖
 
 ```bash
-pip install -r requirements.txt
+pip install -r desktop-py/requirements.txt
 ```
 
-`requirements.txt` 内容：
+`desktop-py/requirements.txt` 内容：
 
 ```
-requests
-pycryptodome
-pycryptodomex
+requests>=2.31.0
+pycryptodome>=3.20.0
+PyQt5>=5.15.0
 ```
 
 #### 方式一：下载 Release 可执行文件（推荐）
@@ -105,8 +105,8 @@ pycryptodomex
 #### 方式二：源码运行
 
 ```bash
-pip install -r requirements.txt
-python gui.py
+pip install -r desktop-py/requirements.txt
+python desktop-py/gui.py
 ```
 
 1. 点击 **登录** 按钮
@@ -119,7 +119,7 @@ python gui.py
 #### 方式三：命令行
 
 ```bash
-python Login.py
+python desktop-py/Login.py
 ```
 
 1. 输入手机号，选择登录方式
@@ -127,12 +127,21 @@ python Login.py
 3. 短信登录：输入图形验证码 → 接收短信 → 输入验证码
 4. 自动完成登录流程
 
+#### 运行测试
+
+```bash
+pip install -r desktop-py/requirements-dev.txt
+pytest -v
+```
+
 #### 自行打包为 exe
 
 ```bash
-pip install pyinstaller
-pyinstaller AutoTicket.spec
+pip install -r desktop-py/requirements-dev.txt
+pyinstaller --noconfirm --clean desktop-py/AutoTicket.spec
 ```
+
+推送 `v*` 格式标签（如 `v2.0.1`）或在 GitHub Actions 中手动触发 `Release Windows EXE`，会自动注入版本号、运行 `pytest`、构建 `dist/AutoTicket.exe`、执行冒烟测试、生成 `SHA256SUMS.txt` 与 `latest.json` 并发布至 GitHub Releases；客户端直接从 GitHub Releases 检查新版本并完成应用内下载、SHA256 校验与自动替换重启。
 
 ---
 
@@ -141,7 +150,7 @@ pyinstaller AutoTicket.spec
 适用于服务器部署和定时任务。
 
 ```bash
-cd JavaScript_Version
+cd cli-js
 npm install
 ```
 
@@ -163,7 +172,7 @@ node AutoTicket.js
 
 ~~小程序 **e家AutoTicket** ，还请低调使用,为爱发电~~。
 
-使用 HBuilderX 打开 `App_Version/app_version` 目录，运行到微信开发者工具即可。
+使用 HBuilderX 打开 `mobile-uniapp` 目录，运行到微信开发者工具即可。
 
 支持密码登录和短信验证码登录。登录前需阅读并同意《用户服务协议》及《隐私政策》，登录完成后可执行每日任务（签到、评论、积分查询），以及绿色出行码展示。
 
@@ -175,47 +184,58 @@ node AutoTicket.js
 AutoTicket/
 ├── README.md                    # 本文档
 ├── LICENSE                      # MIT 许可证
+├── pyproject.toml               # pytest 配置
+├── .github/
+│   └── workflows/
+│       ├── ci.yml               # PR/Push 测试与自动构建 EXE
+│       └── release-exe.yml      # Tag 自动打包并发布 GitHub Release
 │
-├── AutoTicket.py                # Python 主程序 - 定时兑换逻辑
-├── Login.py                     # Python 登录模块 - U067/U004/U065/SMS
-├── Decoder.py                   # Python 解密模块 - data2 解密
-├── gui.py                       # Python 图形界面（PyQt5）
-├── updater.py                   # Python 自动更新模块
-├── stats_client.py              # 在线人数/抢票数统计上报模块（默认地址已内置，可留空关闭）
-├── docs/
-│   └── 数据统计接口对接文档.md    # 服务端接口定义（供服务端开发者参考）
-├── requirements.txt             # Python 依赖
-├── AutoTicket.spec              # PyInstaller 打包配置
+├── desktop-py/                  # Python 桌面端（PyQt5）
+│   ├── AutoTicket.py            # 定时兑换与每日任务核心逻辑
+│   ├── Login.py                 # 登录模块 - U067/U004/U065/SMS
+│   ├── Decoder.py               # data2 解密工具
+│   ├── constants.py             # 常量、端点与跨模式路径解析
+│   ├── gui.py                   # 图形界面（PyQt5）
+│   ├── updater.py               # 自动更新检查、SHA256 校验与替换重启模块
+│   ├── stats_client.py          # 在线人数/抢票数统计上报模块
+│   ├── requirements.txt         # 运行依赖
+│   ├── requirements-dev.txt     # 开发/测试/打包依赖
+│   ├── AutoTicket.spec          # PyInstaller 打包配置
+│   ├── icon.ico                 # 程序图标
+│   └── icons/                   # 界面图标资源
 │
-├── JavaScript_Version/          # JS 命令行版本
+├── cli-js/                      # Node.js 命令行版本
 │   ├── README.md
 │   ├── AutoTicket.js            # 持续兑换脚本
 │   ├── workflow_sigin.js        # 每日工作流脚本
 │   ├── workflow_config.js       # 配置文件
 │   ├── dingtalk_config.js       # 钉钉通知配置
 │   ├── encrypt_rsa.js           # RSA + DESede 加密
-│   └── decrypt.js               # 响应解密
+│   ├── decrypt.js               # 响应解密
+│   └── package.json             # Node.js 依赖清单
 │
-├── App_Version/                 # 微信小程序版本
-│   └── app_version/
-│       ├── pages/
-│       │   ├── login/login.vue  # 登录页面
-│       │   ├── main/main.vue    # 主页面
-│       │   └── qrcode/qrcode.vue# 绿色出行码页面
-│       └── src/
-│           ├── services/
-│           │   ├── authService.js    # 登录相关 API
-│           │   ├── taskService.js    # 任务相关 API
-│           │   ├── cryptoService.js  # 加解密服务
-│           │   ├── constants.js      # 常量 & 端点
-│           │   └── http.js           # HTTP 请求封装
-│           └── utils/
-│               ├── storage.js        # 本地存储
-│               └── time.js           # 时间工具
+├── mobile-uniapp/               # 微信小程序 / uni-app 版本
+│   ├── pages/
+│   │   ├── login/login.vue      # 登录页面
+│   │   ├── main/main.vue        # 主页面
+│   │   ├── qrcode/qrcode.vue    # 绿色出行码页面
+│   │   └── agreement/agreement.vue # 协议页面
+│   └── src/
+│       ├── services/
+│       │   ├── authService.js   # 登录相关 API
+│       │   ├── taskService.js   # 任务相关 API
+│       │   ├── cryptoService.js # 加解密服务
+│       │   ├── statsService.js  # 统计上报服务
+│       │   ├── qrService.js     # 乘车码与地铁券 API
+│       │   ├── constants.js     # 常量 & 端点
+│       │   └── http.js          # HTTP 请求封装
+│       └── utils/
+│           ├── storage.js       # 本地存储
+│           └── time.js          # 时间工具
 │
-├── image/                       # 文档图片
-├── icon.ico                     # 程序图标
-└── config.json                  # 本地配置文件（自动生成）
+├── tests/                       # pytest 单元测试与本地调试服务端
+├── docs/                        # 技术笔记与接口对接文档
+└── image/                       # README 文档图片
 ```
 
 ---
@@ -238,7 +258,7 @@ AutoTicket/
 - **Python 3.x** — 主开发语言
 - **PyQt5** — 图形界面框架
 - **requests** — HTTP 客户端
-- **pycryptodome / pycryptodomex** — 加密库
+- **pycryptodome** — 加密库
 
 ### JavaScript 版
 

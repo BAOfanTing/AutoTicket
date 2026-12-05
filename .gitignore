@@ -1,10 +1,17 @@
-__pycache__/*
-dist
-build
+__pycache__/
+*.py[cod]
+.pytest_cache/
+dist/
+build/
+release/
 gui.spec
 config.json
-AutoTicket.spec
+config.json.corrupt
+captcha.jpg
+tempCodeRunnerFile.py
+desktop-py/_version.py
 node_modules
+unpackage/
 .claude/
 _remote_deploy.sh
 _remotescript.sh
@@ -13,3 +20,4 @@ _runcmd.cmd
 _*.sh
 _*.cmd
 _rl_test.py
+/web/
