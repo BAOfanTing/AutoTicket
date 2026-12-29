@@ -1,0 +1,45 @@
+[package]
+name = "autoticket-rs"
+version = "2.0.1"
+description = "AutoTicket desktop application written in Rust with Tauri v2"
+authors = ["BAOfanTing"]
+edition = "2021"
+build = "build.rs"
+
+[[bin]]
+name = "AutoTicket-rs"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["custom-protocol"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "gzip", "deflate", "stream"] }
+rsa = { version = "0.9", features = ["sha2"] }
+des = "0.8"
+ecb = "0.1"
+cbc = "0.1"
+cipher = { version = "0.4", features = ["block-padding", "alloc"] }
+sha2 = "0.10"
+md-5 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+hex = "0.4"
+chrono = { version = "0.4", features = ["clock"] }
+httpdate = "1.0"
+uuid = { version = "1", features = ["v4"] }
+regex = "1"
+url = "2"
+futures-util = "0.3"
+once_cell = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

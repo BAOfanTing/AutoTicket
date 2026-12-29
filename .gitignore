@@ -1,15 +1,8 @@
-__pycache__/
-*.py[cod]
-.pytest_cache/
 dist/
-build/
 release/
-gui.spec
 config.json
 config.json.corrupt
 captcha.jpg
-tempCodeRunnerFile.py
-desktop-py/_version.py
 node_modules
 unpackage/
 .claude/
@@ -19,5 +12,7 @@ _status.sh
 _runcmd.cmd
 _*.sh
 _*.cmd
-_rl_test.py
 /web/
+desktop-rs/target/
+mobile-uniapp.zip
+.hbuilderx/

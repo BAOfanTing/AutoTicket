@@ -172,15 +172,22 @@
 <script setup>
 import { ref, reactive, computed, watch, nextTick } from 'vue'
 import { onLoad, onUnload } from '@dcloudio/uni-app'
-import { runDailyTaskWorkflow, runExchangeOnce, isExchangeSuccess, isDailyTaskComplete } from '../../src/services/taskService'
+import { runDailyTaskWorkflow, isDailyTaskComplete, grabCrypto } from '../../src/services/taskService'
 import { loadAuth, loadConfig, saveProfiles, loadProfiles, saveActiveProfileIndex, loadActiveProfileIndex } from '../../src/utils/storage'
 import { formatDateTime, getNextRunTime, parseDateTime } from '../../src/utils/time'
-import { queryUserInfo, syncServerTime } from '../../src/services/authService'
+import { queryUserInfo } from '../../src/services/authService'
 import { isStatsEnabled, fetchStats, reportOnline, reportOffline, reportGrab } from '../../src/services/statsService'
+import { runGrabEngine } from '../../src/services/grabEngine'
 
 // ==================== 多开 Profile 管理 ====================
 /** 最多账号数：与 Python 版 3 个圆形头像槽位一致 */
 const MAX_PROFILES = 3
+/** 每个账号独立的抢券运行句柄，用于精确停止与防止串台 */
+const activeGrabRuns = new Map()
+
+function grabRunKey(profile) {
+  return profile?.id || profile?.auth?.loginName || profile?.name || 'anonymous'
+}
 
 /** Profile 列表 */
 const profiles = ref([])
@@ -550,11 +557,13 @@ function stopProgram() {
   if (!p) return
 
   p.state.stopRequested = true
-  p.state.running = false
-  if (p.state.timerId) {
-    clearTimeout(p.state.timerId)
-    p.state.timerId = null
+  const run = activeGrabRuns.get(grabRunKey(p))
+  if (run) {
+    run.cancel()
+    saveProfiles(profiles.value)
+    return
   }
+  p.state.running = false
   appendLog('程序已停止', p)
   saveProfiles(profiles.value)
 }
@@ -578,64 +587,57 @@ async function startProgram() {
 
     p.state.stopRequested = false
     p.state.running = true
-    appendLog('正在同步服务器时间...', ownerProfile)
+    appendLog(`程序已启动，将在 ${form.runTime} 执行高精度抢券，共 ${runCount} 枪`, ownerProfile)
 
-    let offset = 0
+    const accountKey = ownerProfile.auth.userId || ownerProfile.auth.loginName
+    const runKey = grabRunKey(ownerProfile)
+    const run = runGrabEngine({
+      accountId: accountKey,
+      credentials: {
+        loginName: ownerProfile.auth.loginName,
+        userId: accountKey,
+        sesId: ownerProfile.auth.sesId,
+        exchangeId: ownerProfile.config.exchangeId
+      },
+      runCount,
+      timeSleep,
+      targetServerMs: runDate.getTime(),
+      waveMode: 'optimized',
+      targetSuccesses: 1,
+      crypto: grabCrypto,
+      onLog: (message) => appendLog(message, ownerProfile),
+      onSuccess: (success) => {
+        reportGrab(success.exchangeId, accountKey, success.requestId)
+        appendLog(
+          `🎉 抢到票了！request_id=${success.requestId}，正在上报统计...`,
+          ownerProfile
+        )
+        refreshIntegral(ownerProfile)
+      }
+    })
+    activeGrabRuns.set(runKey, run)
+
     try {
-      const serverTime = await syncServerTime(ownerProfile.auth.loginName, ownerProfile.auth.sesId)
-      offset = serverTime - Date.now()
-      appendLog(`服务器时间同步完成，本地偏移: ${offset > 0 ? '+' : ''}${offset}ms`, ownerProfile)
+      const summary = await run.promise
+      if (summary.breakerReason) {
+        appendLog(`本次任务已熔断结束：${summary.breakerReason}`, ownerProfile)
+      } else if (summary.cancelledByCaller || ownerProfile.state.stopRequested) {
+        appendLog('程序已停止', ownerProfile)
+      } else {
+        appendLog(
+          `程序执行完成：计划 ${summary.plannedShots} 枪，发射 ${summary.sentShots} 枪，成功 ${summary.successCount} 次`,
+          ownerProfile
+        )
+      }
+      if (summary.successCount > 0) fetchAndShowStats()
     } catch (error) {
-      appendLog(`服务器时间同步失败，使用本地时间: ${error.message}`, ownerProfile)
-    }
-
-    appendLog(`程序已启动，将在 ${form.runTime} 执行兑换任务，共执行 ${runCount} 次`, ownerProfile)
-
-    // 基于服务器时间计算等待毫秒数
-    const waitMs = Math.max(runDate.getTime() - (Date.now() + offset), 0)
-    p.state.timerId = setTimeout(async () => {
-      // 本轮任务的抢到标记：同一轮只上报一次，与 Python 版 _grab_reported 语义一致
-      let grabReported = false
-      for (let i = 0; i < runCount; i += 1) {
-        if (ownerProfile.state.stopRequested) break
-        appendLog(`准备执行第 ${i + 1} 次兑换请求`, ownerProfile)
-        runExchangeOnce({
-          loginName: ownerProfile.auth.loginName,
-          userId: ownerProfile.auth.userId || ownerProfile.auth.loginName,
-          sesId: ownerProfile.auth.sesId,
-          exchangeId: ownerProfile.config.exchangeId,
-          log: (msg) => appendLog(msg, ownerProfile)
-        }).then((parsed) => {
-          if (isExchangeSuccess(parsed) && !grabReported) {
-            grabReported = true
-            reportGrab(
-              ownerProfile.config.exchangeId,
-              ownerProfile.auth.userId || ownerProfile.auth.loginName
-            )
-            appendLog('🎉 抢到票了！正在上报统计...', ownerProfile)
-            // 成功后后台刷新积分，让槽位上的积分同步下降
-            refreshIntegral(ownerProfile)
-          }
-        }).catch((error) => {
-          appendLog(`兑换请求失败: ${error.message}`, ownerProfile)
-        })
-
-        if (i < runCount - 1 && !ownerProfile.state.stopRequested) {
-          await new Promise((resolve) => {
-            ownerProfile.state.timerId = setTimeout(resolve, Math.max(timeSleep * 1000, 20))
-          })
-        }
-      }
-
+      appendLog(`抢券引擎异常: ${error.message || error}`, ownerProfile)
+    } finally {
+      activeGrabRuns.delete(runKey)
       ownerProfile.state.running = false
-      if (!ownerProfile.state.stopRequested) {
-        appendLog('程序执行完成', ownerProfile)
-      }
       ownerProfile.state.timerId = null
       saveProfiles(profiles.value)
-      // 任务结束后立即拉一次统计，避免刚上报的数字要等下一个 60 秒才显示
-      if (grabReported) fetchAndShowStats()
-    }, waitMs)
+    }
   } catch (error) {
     p.state.running = false
     uni.showToast({ title: error.message, icon: 'none' })
@@ -995,6 +997,14 @@ function migrateLegacyData() {
 }
 
 onUnload(() => {
+  activeGrabRuns.forEach((run) => {
+    try {
+      run.cancel()
+    } catch {
+      // 忽略
+    }
+  })
+  activeGrabRuns.clear()
   stopStatsPolling()
 })
 

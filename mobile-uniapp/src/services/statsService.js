@@ -131,15 +131,17 @@ export async function reportOffline(accountKey = '') {
  * 同一张票的网络重试复用同一个 requestId（只算 1 张），
  * 真实抢到多张票时 requestId 各不相同（正确计多张）。
  */
-export async function reportGrab(exchangeId, accountKey = '') {
+export async function reportGrab(exchangeId, accountKey = '', requestId = '') {
   _ensureReady()
   if (!_apiBase) return
-  const requestId = `g-${Date.now()}-${Math.random().toString(36).slice(2, 18)}`
+  const id = String(requestId || '').trim() ||
+    `g-${Date.now()}-${Math.random().toString(36).slice(2, 18)}`
   _request('POST', PATH_GRAB, {
     client_id: getScopedClientId(accountKey),
     exchange_id: String(exchangeId),
-    request_id: requestId
+    request_id: id
   })
+  return id
 }
 
 /** 拉取统计数据 */

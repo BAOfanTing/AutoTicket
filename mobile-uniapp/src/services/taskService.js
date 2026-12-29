@@ -1,5 +1,10 @@
 import { APP_VER_NO, CHANNEL, ENDPOINTS } from './constants'
-import { buildEncryptedPayload, decryptData2 } from './cryptoService'
+import {
+  buildEncryptedPayload,
+  decryptData2,
+  finalizeEncryptedPayload,
+  prepareEncryptedPayload
+} from './cryptoService'
 import { postJson } from './http'
 
 // 获取当前时间戳字符串（毫秒级）
@@ -84,6 +89,13 @@ async function executeTask(path, payload, log, formatter = JSON.stringify) {
 export function isExchangeSuccess(parsed) {
   if (!parsed || typeof parsed !== 'object') return false
   return String(parsed.msg || '').trim() === '兑换成功'
+}
+
+// 抢券引擎使用的加解密适配器，便于与 UI、网络层解耦
+export const grabCrypto = {
+  prepare: prepareEncryptedPayload,
+  finalize: finalizeEncryptedPayload,
+  decrypt: decryptData2
 }
 
 // 对应 AutoTicket.py 的 build_payload + run_exchange

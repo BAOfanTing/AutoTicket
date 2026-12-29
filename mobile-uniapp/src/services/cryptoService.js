@@ -178,8 +178,9 @@ export function decryptData2(data2) {
   return CryptoJS.enc.Utf8.stringify(decrypted)
 }
 
-// 构建通用加密请求体，复用 AutoTicket.py 的字段规则
-export function buildEncryptedPayload(rawPayload) {
+// 预构建通用加密请求体：RSA 公钥加密与 3DES 字段加密只做一次，
+// 动态字段（如 timestamp）留到发射前由 finalizeEncryptedPayload 填充并签名。
+export function prepareEncryptedPayload(rawPayload) {
   const payload = { ...rawPayload }
   const filtered = {}
   Object.keys(payload).forEach((key) => {
@@ -198,6 +199,16 @@ export function buildEncryptedPayload(rawPayload) {
     }
   })
 
+  return { fields: filtered }
+}
+
+// 在发包前填充动态字段并完成签名，保持原始字段顺序不变
+export function finalizeEncryptedPayload(prepared, overrides = {}) {
+  const filtered = { ...(prepared && prepared.fields ? prepared.fields : prepared) }
+  Object.keys(overrides).forEach((key) => {
+    filtered[key] = overrides[key]
+  })
+
   const keysForSign = []
   const valuesForSign = []
   Object.keys(filtered).forEach((key) => {
@@ -212,4 +223,9 @@ export function buildEncryptedPayload(rawPayload) {
   filtered.sign = rsaSha256Sign(SIGNING_PRIVATE_KEY_PEM, signText)
 
   return filtered
+}
+
+// 构建通用加密请求体，复用 AutoTicket.py 的字段规则
+export function buildEncryptedPayload(rawPayload) {
+  return finalizeEncryptedPayload(prepareEncryptedPayload(rawPayload))
 }
