@@ -93,9 +93,6 @@ jobs:
         with:
           workspaces: desktop-rs -> target
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android SDK and NDK
         shell: bash
         run: |
