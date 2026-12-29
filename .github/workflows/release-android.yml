@@ -1,0 +1,256 @@
+name: Release Android APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Build type (release falls back to debug when signing secrets are missing)"
+        required: true
+        default: release
+        type: choice
+        options:
+          - release
+          - debug
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    name: Build AutoTicket Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version and build type
+        id: meta
+        shell: bash
+        env:
+          INPUT_BUILD_TYPE: ${{ inputs.build_type }}
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            REQUESTED="release"
+          else
+            VERSION="$(sed -n 's/^pub const DEFAULT_VERSION: &str = "\(.*\)";/\1/p' desktop-rs/src/constants.rs | head -n 1)"
+            REQUESTED="${INPUT_BUILD_TYPE:-release}"
+          fi
+          VERSION="${VERSION#v}"
+          if [[ -z "$VERSION" ]]; then
+            echo "Unable to resolve release version" >&2
+            exit 1
+          fi
+
+          SIGNING_FALLBACK=false
+          BUILD_TYPE="$REQUESTED"
+          if [[ "$REQUESTED" == "release" ]]; then
+            if [[ -n "$KS_B64" && -n "$KS_PASSWORD" && -n "$KEY_ALIAS" && -n "$KEY_PASSWORD" ]]; then
+              BUILD_TYPE=release
+            else
+              BUILD_TYPE=debug
+              SIGNING_FALLBACK=true
+            fi
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "requested_build_type=$REQUESTED" >> "$GITHUB_OUTPUT"
+          echo "build_type=$BUILD_TYPE" >> "$GITHUB_OUTPUT"
+          echo "signing_fallback=$SIGNING_FALLBACK" >> "$GITHUB_OUTPUT"
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Resolved version: $VERSION, build type: $BUILD_TYPE, signing fallback: $SIGNING_FALLBACK"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Tauri CLI dependencies
+        working-directory: desktop-rs
+        run: npm install --include=dev --no-audit --no-fund
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-rs -> target
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-36" \
+            "platforms;android-37.0" \
+            "build-tools;36.0.0" \
+            "build-tools;37.0.0" \
+            "ndk;27.2.12479018"
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+            echo "NDK_HOME=$SDK_ROOT/ndk/27.2.12479018"
+          } >> "$GITHUB_ENV"
+
+      - name: Install Linux dependencies for Tauri tests
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            patchelf
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path desktop-rs/Cargo.toml
+
+      - name: Decode release keystore
+        if: steps.meta.outputs.build_type == 'release'
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          KS_PATH="$GITHUB_WORKSPACE/desktop-rs/gen/android/release.keystore"
+          printf '%s' "$KS_B64" | tr -d '\n\r' | base64 -d > "$KS_PATH"
+          chmod 600 "$KS_PATH"
+          echo "ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+
+      - name: Build signed Release APK
+        if: steps.meta.outputs.build_type == 'release'
+        working-directory: desktop-rs
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          AUTOTICKET_VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          npm run tauri -- android build \
+            --apk \
+            --target aarch64 \
+            --ci \
+            --config "{\"version\":\"${VERSION}\"}"
+
+      - name: Build Debug APK
+        if: steps.meta.outputs.build_type == 'debug'
+        working-directory: desktop-rs
+        env:
+          AUTOTICKET_VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          npm run tauri -- android build \
+            --debug \
+            --apk \
+            --target aarch64 \
+            --ci \
+            --config "{\"version\":\"${VERSION}\"}"
+
+      - name: Collect APK and generate SHA256
+        id: package
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_TYPE: ${{ steps.meta.outputs.build_type }}
+        run: |
+          set -euo pipefail
+          mapfile -t APKS < <(
+            find desktop-rs/gen/android/app/build/outputs/apk \
+              -type f -name '*.apk' \
+              -path "*/${BUILD_TYPE}/*" |
+            sort
+          )
+          if [[ ${#APKS[@]} -eq 0 ]]; then
+            echo "No ${BUILD_TYPE} APK found" >&2
+            find desktop-rs/gen/android/app/build/outputs -maxdepth 6 -type f || true
+            exit 1
+          fi
+          APK="${APKS[${#APKS[@]}-1]}"
+          mkdir -p dist/android
+          OUT="dist/android/AutoTicket-${VERSION}-android.apk"
+          cp "$APK" "$OUT"
+          (
+            cd dist/android
+            sha256sum "AutoTicket-${VERSION}-android.apk" > SHA256SUMS-android.txt
+          )
+          echo "apk_path=$OUT" >> "$GITHUB_OUTPUT"
+          echo "Selected APK: $APK"
+          cat dist/android/SHA256SUMS-android.txt
+
+      - name: Write job summary
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          REQUESTED: ${{ steps.meta.outputs.requested_build_type }}
+          BUILD_TYPE: ${{ steps.meta.outputs.build_type }}
+          SIGNING_FALLBACK: ${{ steps.meta.outputs.signing_fallback }}
+        run: |
+          {
+            echo "## AutoTicket Android APK"
+            echo ""
+            echo "- Version: \`${VERSION}\`"
+            echo "- Build type: \`${BUILD_TYPE}\`"
+            echo "- Artifact: \`AutoTicket-${VERSION}-android.apk\`"
+            echo "- Checksum: \`SHA256SUMS-android.txt\`"
+            if [[ "$SIGNING_FALLBACK" == "true" ]]; then
+              echo ""
+              echo "> ⚠️ 未检测到完整的签名 Secrets（\`ANDROID_KEYSTORE_BASE64\`、\`ANDROID_KEYSTORE_PASSWORD\`、\`ANDROID_KEY_ALIAS\`、\`ANDROID_KEY_PASSWORD\`），已自动降级构建可安装的 Debug APK（默认 debug 签名）。"
+            elif [[ "$REQUESTED" == "debug" ]]; then
+              echo ""
+              echo "> 本次为手动选择的 Debug 构建，使用 Android 默认 debug 签名。"
+            else
+              echo ""
+              echo "> Release APK 已使用配置的密钥完成签名。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoTicket-android-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.build_type }}
+          path: |
+            dist/android/AutoTicket-${{ steps.meta.outputs.version }}-android.apk
+            dist/android/SHA256SUMS-android.txt
+          retention-days: 30
+
+      - name: Publish APK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          APK="${{ steps.package.outputs.apk_path }}"
+          SUMS="dist/android/SHA256SUMS-android.txt"
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --title "AutoTicket $TAG" --generate-notes || true
+          fi
+          gh release upload "$TAG" "$APK" "$SUMS" --clobber

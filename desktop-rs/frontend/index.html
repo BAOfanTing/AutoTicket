@@ -2,14 +2,14 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>AutoTicket - 免费开源使用</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
-<body>
+<body data-mobile-tab="dashboard">
   <div class="app-shell">
     <!-- 登录与多账号区 -->
-    <section class="card group-box">
+    <section class="card group-box accounts-group">
       <div class="group-title">登录</div>
       <div class="header-row">
         <span class="promo-text">小程序 e家AutoTicket 已上线，手机端即可使用</span>
@@ -27,7 +27,7 @@
     </section>
 
     <!-- 实时统计区（默认隐藏，服务端开启且拉取成功后显示） -->
-    <section id="statsGroup" class="card group-box hidden">
+    <section id="statsGroup" class="card group-box hidden" data-mobile-view="logs">
       <div class="group-title">实时统计</div>
       <div class="stats-grid">
         <div class="stat-card">
@@ -50,7 +50,7 @@
     </section>
 
     <!-- 配置参数区 -->
-    <section class="card group-box config-group">
+    <section class="card group-box config-group" data-mobile-view="dashboard">
       <div class="group-title">配置参数</div>
       <div class="form-grid">
         <div class="form-item form-item-coupon">
@@ -89,14 +89,48 @@
       <button id="startBtn" class="btn btn-primary" type="button" disabled>启动</button>
       <button id="stopBtn" class="btn btn-stop" type="button" disabled>停止</button>
       <button id="dailyTaskBtn" class="btn btn-default" type="button" disabled>执行每日任务</button>
+      <button id="mobileSubwayBtn" class="btn btn-qr mobile-only" type="button" disabled>地铁优惠券</button>
       <button id="qrCodeBtn" class="btn btn-qr" type="button" disabled>绿色出行码</button>
     </div>
 
+    <div id="keepAwakeHint" class="keep-awake-hint mobile-only hidden" role="status">
+      📱 抢券运行中：已开启屏幕常亮，请保持 AutoTicket 在前台运行。
+    </div>
+
+    <section class="card group-box mobile-only mobile-qr-panel" data-mobile-view="qr">
+      <div class="group-title">绿色出行码</div>
+      <p class="mobile-panel-desc">白底高对比度展示乘车码，并可查询地铁优惠券。</p>
+      <button id="mobileQrOpenBtn" class="btn btn-qr btn-full" type="button" disabled>打开绿色出行码</button>
+    </section>
+
     <!-- 运行日志区 -->
-    <section class="card group-box log-group">
+    <section class="card group-box log-group" data-mobile-view="logs">
       <div class="group-title">运行日志</div>
       <div id="logPanel" class="log-panel" aria-live="polite"></div>
     </section>
+  </div>
+
+  <nav id="mobileTabBar" class="mobile-tab-bar" aria-label="移动端导航">
+    <button class="mobile-tab-btn active" type="button" data-mobile-tab="dashboard">
+      <span class="mobile-tab-icon">🚀</span><span>抢券仪表盘</span>
+    </button>
+    <button class="mobile-tab-btn" type="button" data-mobile-tab="daily">
+      <span class="mobile-tab-icon">📅</span><span>每日任务与地铁券</span>
+    </button>
+    <button class="mobile-tab-btn" type="button" data-mobile-tab="qr">
+      <span class="mobile-tab-icon">🟩</span><span>绿色出行码</span>
+    </button>
+    <button class="mobile-tab-btn" type="button" data-mobile-tab="logs">
+      <span class="mobile-tab-icon">📊</span><span>统计与日志</span>
+    </button>
+  </nav>
+
+  <div id="grabSuccessBanner" class="grab-success-banner hidden" role="alert" aria-live="assertive">
+    <div class="grab-success-content">
+      <div class="grab-success-title">🎉 中签成功</div>
+      <div id="grabSuccessText" class="grab-success-text"></div>
+    </div>
+    <button id="grabSuccessCloseBtn" class="grab-success-close" type="button">知道了</button>
   </div>
 
   <!-- 右键菜单 -->
@@ -117,7 +151,7 @@
 
       <div class="modal-form">
         <label class="mini-label" for="loginPhoneInput">手机号</label>
-        <input id="loginPhoneInput" class="modal-input" type="text" placeholder="请输入手机号" />
+        <input id="loginPhoneInput" class="modal-input" type="text" inputmode="tel" autocomplete="tel" placeholder="请输入手机号" />
 
         <div id="pwdFieldWrap" class="field-wrap">
           <label class="mini-label" for="loginPasswordInput">密码</label>
@@ -135,7 +169,7 @@
         <div id="smsFieldWrap" class="field-wrap hidden">
           <label class="mini-label" for="loginSmsInput">短信验证码</label>
           <div class="sms-row">
-            <input id="loginSmsInput" class="modal-input flex-1" type="text" placeholder="请输入短信验证码" />
+            <input id="loginSmsInput" class="modal-input flex-1" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="请输入短信验证码" />
             <button id="sendSmsBtn" class="btn-inline-primary" type="button">获取验证码</button>
           </div>
         </div>

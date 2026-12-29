@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub const BASE_URL: &str = "https://app.hzgh.org.cn";
 pub const QR_CODE_ENGINE_URL: &str = "https://hzcode.96225.com/hzcitizencodeengine/codeEngine/apply";
@@ -38,14 +39,56 @@ pub const SERVER_UPDATE_URL: &str =
 
 pub const MAX_PROFILES: usize = 3;
 
-/// Returns the application directory (directory containing the running executable).
-pub fn get_app_dir() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            return parent.to_path_buf();
+static APP_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Stores the application data directory resolved from Tauri's `app.path().app_data_dir()`.
+pub fn set_app_data_dir(dir: PathBuf) {
+    let _ = APP_DATA_DIR.set(dir);
+}
+
+/// Returns the platform application data directory (fallback for CLI smoke tests).
+pub fn get_app_data_dir() -> PathBuf {
+    if let Some(dir) = APP_DATA_DIR.get() {
+        return dir.clone();
+    }
+    default_app_data_dir()
+}
+
+fn default_app_data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("AUTOTICKET_DATA_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
         }
     }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("com.baofanting.autoticket");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("com.baofanting.autoticket");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            return PathBuf::from(xdg).join("com.baofanting.autoticket");
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("com.baofanting.autoticket");
+        }
+    }
+    std::env::temp_dir().join("com.baofanting.autoticket")
 }
 
 /// Checks whether the executable appears to be running inside a Cargo build directory.
@@ -72,32 +115,9 @@ pub fn is_cargo_target_exe(exe_path: &Path) -> bool {
     false
 }
 
-/// Resolves the unified `config.json` path next to the executable, with dev fallback to repo root.
+/// Resolves the unified `config.json` path inside the application data directory.
 pub fn get_config_path() -> PathBuf {
-    let app_dir = get_app_dir();
-    let primary = app_dir.join("config.json");
-    if primary.exists() {
-        return primary;
-    }
-
-    if let Ok(exe) = std::env::current_exe() {
-        if is_cargo_target_exe(&exe) {
-            if let Ok(cwd) = std::env::current_dir() {
-                let cwd_cfg = cwd.join("config.json");
-                if cwd_cfg.exists() {
-                    return cwd_cfg;
-                }
-                if let Some(parent) = cwd.parent() {
-                    let parent_cfg = parent.join("config.json");
-                    if parent_cfg.exists() {
-                        return parent_cfg;
-                    }
-                }
-            }
-        }
-    }
-
-    primary
+    get_app_data_dir().join("config.json")
 }
 
 #[cfg(test)]

@@ -10,6 +10,10 @@ build = "build.rs"
 name = "AutoTicket-rs"
 path = "src/main.rs"
 
+[lib]
+name = "autoticket_rs"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -19,7 +23,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
-reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "gzip", "deflate", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-webpki-roots", "gzip", "deflate", "stream"] }
 rsa = { version = "0.9", features = ["sha2"] }
 des = "0.8"
 ecb = "0.1"

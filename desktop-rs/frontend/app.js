@@ -13,6 +13,7 @@
   let currentStagedPath = '';
   let isDownloadingUpdate = false;
   let contextTargetIndex = null;
+  let successBannerTimer = null;
   const couponPickButtons = Array.from(document.querySelectorAll('.coupon-pick-card'));
 
   const el = {
@@ -33,7 +34,14 @@
     startBtn: document.getElementById('startBtn'),
     stopBtn: document.getElementById('stopBtn'),
     dailyTaskBtn: document.getElementById('dailyTaskBtn'),
+    mobileSubwayBtn: document.getElementById('mobileSubwayBtn'),
     qrCodeBtn: document.getElementById('qrCodeBtn'),
+    mobileQrOpenBtn: document.getElementById('mobileQrOpenBtn'),
+    keepAwakeHint: document.getElementById('keepAwakeHint'),
+    mobileTabBar: document.getElementById('mobileTabBar'),
+    grabSuccessBanner: document.getElementById('grabSuccessBanner'),
+    grabSuccessText: document.getElementById('grabSuccessText'),
+    grabSuccessCloseBtn: document.getElementById('grabSuccessCloseBtn'),
     logPanel: document.getElementById('logPanel'),
     slotContextMenu: document.getElementById('slotContextMenu'),
     ctxDeleteProfileBtn: document.getElementById('ctxDeleteProfileBtn'),
@@ -82,6 +90,15 @@
     dialogCancelBtn: document.getElementById('dialogCancelBtn'),
     dialogOkBtn: document.getElementById('dialogOkBtn'),
   };
+  const mobileTabButtons = Array.from(document.querySelectorAll('.mobile-tab-btn'));
+
+  function isAndroidClient() {
+    return /Android/i.test(navigator.userAgent || '');
+  }
+
+  function isMobileViewport() {
+    return window.matchMedia('(max-width: 767px)').matches;
+  }
 
   function todayIso() {
     const d = new Date();
@@ -142,10 +159,40 @@
   }
 
   function appendLog(payload) {
-    const line = document.createElement('div');
-    line.className = payload.highlight ? 'log-line highlight' : 'log-line';
-    line.textContent = `[${payload.timestamp}] [${maskDisplayName(payload.owner)}] ${payload.message}`;
-    el.logPanel.appendChild(line);
+    const prefix = `[${payload.timestamp}] [${maskDisplayName(payload.owner)}]`;
+    const message = String(payload.message || '');
+    if (message.startsWith('SHOT ')) {
+      const line = document.createElement('div');
+      line.className = `log-line log-shot${payload.highlight ? ' highlight' : ''}`;
+
+      let summaryText = 'SHOT 诊断详情（点击展开）';
+      try {
+        const diag = JSON.parse(message.slice(5));
+        const shotIndex = diag.shot_index ?? '-';
+        const outcome = diag.outcome ?? 'unknown';
+        const rtt = Number.isFinite(Number(diag.rtt_ms)) ? ` · RTT ${Number(diag.rtt_ms).toFixed(1)}ms` : '';
+        summaryText = `SHOT #${shotIndex} · ${outcome}${rtt} · 点击展开`;
+      } catch (_) {}
+
+      const summary = document.createElement('button');
+      summary.type = 'button';
+      summary.className = 'log-shot-summary';
+      summary.textContent = `${prefix} ${summaryText}`;
+
+      const full = document.createElement('div');
+      full.className = 'log-shot-full';
+      full.textContent = `${prefix} ${message}`;
+
+      summary.addEventListener('click', () => line.classList.toggle('expanded'));
+      line.appendChild(summary);
+      line.appendChild(full);
+      el.logPanel.appendChild(line);
+    } else {
+      const line = document.createElement('div');
+      line.className = payload.highlight ? 'log-line highlight' : 'log-line';
+      line.textContent = `${prefix} ${message}`;
+      el.logPanel.appendChild(line);
+    }
     el.logPanel.scrollTop = el.logPanel.scrollHeight;
   }
 
@@ -239,7 +286,9 @@
         const running = runningSet.has(p.id);
         const statusEl = document.createElement('div');
         statusEl.className = `slot-status${running ? ' running' : ''}`;
-        statusEl.textContent = running ? '● 运行中' : '● 未运行';
+        statusEl.textContent = running
+          ? (isAndroidClient() ? '● 运行中 · 保持前台' : '● 运行中')
+          : '● 未运行';
         info.appendChild(statusEl);
       } else {
         const nameEl = document.createElement('div');
@@ -295,6 +344,8 @@
     el.stopBtn.disabled = !hasWorker;
     el.dailyTaskBtn.disabled = busy || !loggedIn;
     el.qrCodeBtn.disabled = !loggedIn;
+    el.mobileSubwayBtn.disabled = !loggedIn;
+    el.mobileQrOpenBtn.disabled = !loggedIn;
   }
 
   function applyState(nextState, syncForm = true, resetRunTime = false) {
@@ -310,6 +361,8 @@
       syncFormFromProfile(resetRunTime);
     }
     refreshButtons();
+    const scheduling = Boolean(appState && appState.running_pids && appState.running_pids.length > 0);
+    el.keepAwakeHint.classList.toggle('hidden', !(scheduling && isAndroidClient()));
   }
 
   async function handleSlotClick(index) {
@@ -586,8 +639,10 @@
     }
   }
 
-  el.qrCodeBtn.addEventListener('click', async () => {
+  async function openQrModal(focusCoupons = false) {
     el.qrCodeBtn.disabled = true;
+    el.mobileQrOpenBtn.disabled = true;
+    el.mobileSubwayBtn.disabled = true;
     try {
       const data = await invoke('load_qr_code');
       el.qrCodeImg.src = data.qr_data_url;
@@ -600,12 +655,22 @@
       });
       renderSubwayCoupons(data.subway_info);
       el.qrModal.classList.remove('hidden');
+      if (focusCoupons) {
+        setTimeout(() => {
+          const couponBox = el.qrModal.querySelector('.qr-coupon-box');
+          if (couponBox) couponBox.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }, 80);
+      }
     } catch (err) {
       await showAlert('获取失败', String(err));
     } finally {
       refreshButtons();
     }
-  });
+  }
+
+  el.qrCodeBtn.addEventListener('click', () => openQrModal(false));
+  el.mobileQrOpenBtn.addEventListener('click', () => openQrModal(false));
+  el.mobileSubwayBtn.addEventListener('click', () => openQrModal(true));
 
   document.querySelectorAll('.coupon-tab').forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -809,8 +874,39 @@
     }
   });
 
+  // ==================== Mobile Layout & Notifications ====================
+  function setMobileTab(tab) {
+    const target = String(tab || 'dashboard');
+    document.body.dataset.mobileTab = target;
+    mobileTabButtons.forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.mobileTab === target);
+    });
+  }
+
+  mobileTabButtons.forEach((btn) => {
+    btn.addEventListener('click', () => setMobileTab(btn.dataset.mobileTab));
+  });
+
+  el.grabSuccessCloseBtn.addEventListener('click', () => {
+    el.grabSuccessBanner.classList.add('hidden');
+  });
+
+  function showGrabSuccess(payload) {
+    if (!isAndroidClient()) return;
+    const owner = maskDisplayName((payload && payload.owner) || '');
+    const message = (payload && payload.message) || '已中签，请及时查看。';
+    el.grabSuccessText.textContent = owner ? `${owner} · ${message}` : message;
+    el.grabSuccessBanner.classList.remove('hidden');
+    clearTimeout(successBannerTimer);
+    successBannerTimer = setTimeout(() => {
+      el.grabSuccessBanner.classList.add('hidden');
+    }, 8000);
+  }
+
   // ==================== Tauri Events & Init ====================
   async function init() {
+    setMobileTab(document.body.dataset.mobileTab || 'dashboard');
+
     await listen('log-message', (event) => {
       appendLog(event.payload);
     });
@@ -821,6 +917,10 @@
 
     await listen('session-expired', async (event) => {
       await showAlert('登录已失效', event.payload.message || '登录会话已失效，请重新登录。');
+    });
+
+    await listen('grab-success', (event) => {
+      showGrabSuccess(event.payload);
     });
 
     await listen('stats-updated', (event) => {

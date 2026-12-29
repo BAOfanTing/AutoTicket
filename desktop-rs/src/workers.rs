@@ -130,6 +130,10 @@ pub fn spawn_exchange_worker(
     stop_flag: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
+        #[cfg(mobile)]
+        {
+            let _ = crate::mobile::set_keep_screen_on(&app, true);
+        }
         let effective_run_count = run_count.clamp(1, 20);
         emit_log(
             &app,
@@ -205,6 +209,18 @@ pub fn spawn_exchange_worker(
                                     success.request_id
                                 ),
                             );
+                            #[cfg(mobile)]
+                            {
+                                let _ = crate::mobile::vibrate(&app_events, 220);
+                            }
+                            let _ = app_events.emit(
+                                "grab-success",
+                                serde_json::json!({
+                                    "owner": owner_events.clone(),
+                                    "message": format!("中签成功 request_id={}", success.request_id),
+                                    "exchange_id": success.exchange_id.clone(),
+                                }),
+                            );
                             let (api_base, client_id) = {
                                 let cfg = cfg_arc.read().await;
                                 (cfg.stats_api_base.clone(), cfg.client_id.clone())
@@ -271,10 +287,17 @@ pub fn spawn_exchange_worker(
         }
 
         // Cleanup finished task state
-        {
+        let has_remaining_tasks = {
             let mut tasks = state.exchange_tasks.lock().await;
             tasks.remove(&profile_id);
+            !tasks.is_empty()
+        };
+        #[cfg(mobile)]
+        if !has_remaining_tasks {
+            let _ = crate::mobile::set_keep_screen_on(&app, false);
         }
+        #[cfg(desktop)]
+        let _ = has_remaining_tasks;
         let was_stopped = {
             let mut stopped = state.stopped_pids.lock().await;
             stopped.remove(&profile_id)

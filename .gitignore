@@ -16,3 +16,10 @@ _*.cmd
 desktop-rs/target/
 mobile-uniapp.zip
 .hbuilderx/
+desktop-rs/gen/android/.gradle/
+desktop-rs/gen/android/**/build/
+desktop-rs/gen/android/local.properties
+desktop-rs/gen/android/**/keystore.properties
+desktop-rs/gen/android/**/*.jks
+desktop-rs/gen/android/**/*.keystore
+__pycache__/

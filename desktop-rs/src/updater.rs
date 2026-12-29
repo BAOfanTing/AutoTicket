@@ -1,3 +1,4 @@
+#[cfg(desktop)]
 use futures_util::StreamExt;
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -5,21 +6,33 @@ use reqwest::header::{ACCEPT, CACHE_CONTROL, USER_AGENT};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(desktop)]
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
+#[cfg(desktop)]
 use std::fs::{self, File};
+#[cfg(desktop)]
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(desktop)]
+use std::path::PathBuf;
+#[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+#[cfg(desktop)]
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+#[cfg(desktop)]
+use std::time::Instant;
+use std::time::Duration;
 use url::Url;
 
 use crate::api::now_ms;
 use crate::config::{normalize_version, safe_int};
+#[cfg(desktop)]
+use crate::constants::is_cargo_target_exe;
+#[cfg(mobile)]
+use crate::constants::GITHUB_REPO;
 use crate::constants::{
-    is_cargo_target_exe, CURRENT_VERSION, DEFAULT_UPDATE_URL, GITHUB_RELEASE_API_URL,
-    SERVER_UPDATE_URL,
+    CURRENT_VERSION, DEFAULT_UPDATE_URL, GITHUB_RELEASE_API_URL, SERVER_UPDATE_URL,
 };
 
 static VERSION_RE: Lazy<Regex> = Lazy::new(|| {
@@ -52,6 +65,8 @@ pub struct UpdateCheckResult {
 pub struct ParsedManifest {
     pub latest_version: String,
     pub download_url: String,
+    pub android_download_url: String,
+    pub release_page_url: String,
     pub sha256: String,
     pub sha256_url: String,
     pub size: u64,
@@ -66,10 +81,16 @@ enum PreSeg {
     Alpha(String),
 }
 
+#[cfg(desktop)]
 pub fn is_packaged_app() -> bool {
     std::env::current_exe()
         .map(|p| !is_cargo_target_exe(&p))
         .unwrap_or(false)
+}
+
+#[cfg(mobile)]
+pub fn is_packaged_app() -> bool {
+    true
 }
 
 pub fn is_valid_http_url(raw: &str) -> bool {
@@ -235,6 +256,7 @@ fn parse_github_release(obj: &serde_json::Map<String, Value>) -> ParsedManifest 
 
     let mut exe_asset: Option<&serde_json::Map<String, Value>> = None;
     let mut sums_asset: Option<&serde_json::Map<String, Value>> = None;
+    let mut apk_asset: Option<&serde_json::Map<String, Value>> = None;
 
     for asset in &assets {
         let Some(a) = asset.as_object() else {
@@ -259,10 +281,16 @@ fn parse_github_release(obj: &serde_json::Map<String, Value>) -> ParsedManifest 
             exe_asset = Some(a);
         } else if name == "sha256sums.txt" {
             sums_asset = Some(a);
+        } else if name.ends_with(".apk") {
+            let prefer = name.contains("android");
+            if apk_asset.is_none() || prefer {
+                apk_asset = Some(a);
+            }
         }
     }
 
     let mut download_url = String::new();
+    let mut android_download_url = String::new();
     let mut sha256 = String::new();
     let mut size = 0_u64;
 
@@ -291,6 +319,17 @@ fn parse_github_release(obj: &serde_json::Map<String, Value>) -> ParsedManifest 
         }
     }
 
+    if let Some(a) = apk_asset {
+        let raw_url = a
+            .get("browser_download_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if is_valid_http_url(raw_url) {
+            android_download_url = raw_url.to_string();
+        }
+    }
+
     let sha256_url = sums_asset
         .and_then(|a| a.get("browser_download_url").and_then(Value::as_str))
         .map(str::trim)
@@ -301,6 +340,14 @@ fn parse_github_release(obj: &serde_json::Map<String, Value>) -> ParsedManifest 
     ParsedManifest {
         latest_version,
         download_url,
+        android_download_url,
+        release_page_url: obj
+            .get("html_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| is_valid_http_url(u))
+            .unwrap_or("")
+            .to_string(),
         sha256,
         sha256_url,
         size,
@@ -357,6 +404,19 @@ pub fn parse_update_manifest(payload: &Value, base_url: &str) -> Result<ParsedMa
         .and_then(Value::as_str)
         .unwrap_or("");
     let download_url = resolve_url(raw_download, base_url);
+    let raw_android_download = data
+        .get("android_download_url")
+        .or_else(|| data.get("apk_url"))
+        .or_else(|| data.get("android_url"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let android_download_url = resolve_url(raw_android_download, base_url);
+    let raw_release_page = data
+        .get("release_url")
+        .or_else(|| data.get("html_url"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let release_page_url = resolve_url(raw_release_page, base_url);
 
     let raw_sha = data
         .get("sha256")
@@ -393,6 +453,8 @@ pub fn parse_update_manifest(payload: &Value, base_url: &str) -> Result<ParsedMa
     Ok(ParsedManifest {
         latest_version,
         download_url,
+        android_download_url,
+        release_page_url,
         sha256,
         sha256_url,
         size,
@@ -553,15 +615,35 @@ pub async fn check_for_updates(
         }
     }
 
+    #[cfg(desktop)]
+    let download_url = manifest.download_url.clone();
+    #[cfg(mobile)]
+    let download_url = if !manifest.android_download_url.is_empty() {
+        manifest.android_download_url.clone()
+    } else if manifest
+        .download_url
+        .to_ascii_lowercase()
+        .ends_with(".apk")
+    {
+        manifest.download_url.clone()
+    } else if !manifest.release_page_url.is_empty() {
+        manifest.release_page_url.clone()
+    } else {
+        format!("https://github.com/{GITHUB_REPO}/releases/latest")
+    };
+
+    #[cfg(desktop)]
     let can_auto_update =
-        packaged && !manifest.download_url.is_empty() && !manifest.sha256.is_empty();
+        packaged && !download_url.is_empty() && !manifest.sha256.is_empty();
+    #[cfg(mobile)]
+    let can_auto_update = false;
 
     UpdateCheckResult {
         ok: true,
         has_update,
         current_version,
         latest_version: manifest.latest_version,
-        download_url: manifest.download_url,
+        download_url,
         sha256: manifest.sha256,
         sha256_url: manifest.sha256_url,
         size: manifest.size,
@@ -579,6 +661,7 @@ pub async fn check_for_updates(
     }
 }
 
+#[cfg(desktop)]
 pub async fn download_and_verify_update<F>(
     download_url: &str,
     expected_sha256: &str,
@@ -734,6 +817,7 @@ where
     result
 }
 
+#[cfg(desktop)]
 pub fn build_windows_updater_script() -> String {
     [
         "param(",
@@ -787,7 +871,7 @@ pub fn build_windows_updater_script() -> String {
     .join("\n")
 }
 
-#[cfg(windows)]
+#[cfg(all(desktop, windows))]
 pub fn launch_windows_self_update(
     staged_exe: &Path,
     target_exe: Option<&Path>,
@@ -853,7 +937,7 @@ pub fn launch_windows_self_update(
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(all(desktop, not(windows)))]
 pub fn launch_windows_self_update(
     _staged_exe: &Path,
     _target_exe: Option<&Path>,
@@ -863,6 +947,7 @@ pub fn launch_windows_self_update(
     Err("自动替换重启仅支持 Windows 平台".to_string())
 }
 
+#[cfg(desktop)]
 pub fn cleanup_stale_update_files() {
     if !is_packaged_app() {
         return;
@@ -955,7 +1040,7 @@ mod tests {
         assert_eq!(parsed.notes, "修复若干问题");
     }
 
-    #[cfg(windows)]
+    #[cfg(all(desktop, windows))]
     #[test]
     fn test_windows_self_update_replacement_unicode_path() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -979,6 +1064,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(desktop)]
     #[tokio::test]
     async fn test_download_and_verify_update_flows() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
