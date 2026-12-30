@@ -25,6 +25,7 @@
 - [版本对比](#-版本对比)
 - [快速开始](#-快速开始)
   - [Rust 桌面版](#-rust-桌面版)
+  - [Android APK](#android-apk)
   - [JavaScript 版本](#-javascript-版本)
   - [微信小程序](#微信小程序)
 - [项目结构](#-项目结构)
@@ -38,7 +39,7 @@
 
 AutoTicket 是一个针对 **杭工e家 APP** 的自动化脚本集合。通过对 APP 接口的逆向分析，实现了**登录**、**每日签到**、**评论**、**积分查询**和**优惠券定时兑换**等功能的自动化。
 
-项目提供 **Rust 桌面端**（Tauri 图形界面，单文件 exe）、**JavaScript**（命令行）和**微信小程序**三种形态，满足不同使用场景。
+项目提供 **Rust 桌面端**（Tauri 图形界面，单文件 exe）、**Android 端**（Tauri APK）、**JavaScript**（命令行）和**微信小程序**四种形态，满足不同使用场景。
 
 ![1779259878375](image/README/1779259878375.png)
 
@@ -124,6 +125,33 @@ cargo test --manifest-path desktop-rs/Cargo.toml
 
 ---
 
+### Android APK
+
+Tauri v2 界面已适配 Android，与桌面端共用同一套登录、每日任务、绿色出行码及高精度抢券核心。
+
+#### 下载安装
+
+从 [GitHub Releases](https://github.com/BAOfanTing/AutoTicket/releases) 下载最新的 `AutoTicket-<版本号>-android.apk`（当前为 `AutoTicket-2.0.1-android.apk`），同页提供 `SHA256SUMS-android.txt` 校验文件。
+
+- 包体仅包含 `arm64-v8a`，适用于 Android 7.0（API 24）及以上的 64 位手机
+- 允许浏览器或文件管理器“安装未知来源应用”后安装
+- 抢券任务运行期间建议保持应用在前台；Android 端会自动开启屏幕常亮，任务结束、熔断或手动停止后恢复，中签时触发短震动与横幅提示
+- Android 端自动更新会打开对应 Release 下载链接，不再执行桌面端的替换重启
+
+安装前可在 PowerShell 中校验 APK：
+
+```powershell
+Get-FileHash .\AutoTicket-2.0.1-android.apk -Algorithm SHA256
+```
+
+#### 云端与本地构建
+
+推送 `v*` 标签或手动触发 `Release Android APK` 工作流会自动运行测试并构建 APK：配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 四个 Secrets 时构建签名 Release APK 并附加到对应 Release；未配置时自动降级为使用默认调试签名的可安装 Debug APK 并上传为 Artifact。
+
+本地 JDK 17、Android SDK/NDK、Rust Android 目标配置及签名打包命令见 [docs/ANDROID_BUILD.md](docs/ANDROID_BUILD.md)。
+
+---
+
 ### JavaScript 版本
 
 适用于服务器部署和定时任务。
@@ -166,9 +194,12 @@ AutoTicket/
 ├── .github/
 │   └── workflows/
 │       ├── ci.yml               # PR/Push 测试与自动构建 EXE
-│       └── release-exe.yml      # Tag 自动打包并发布 GitHub Release
+│       ├── release-exe.yml      # Tag 自动打包并发布 GitHub Release
+│       └── release-android.yml  # Tag/手动触发构建并发布 Android APK
+├── docs/
+│   └── ANDROID_BUILD.md         # Android 本地环境、签名与打包说明
 │
-├── desktop-rs/                  # Rust + Tauri v2 桌面端（当前正式版本）
+├── desktop-rs/                  # Rust + Tauri v2 桌面端与 Android 端（当前正式版本）
 │   ├── Cargo.toml               # Rust 依赖与二进制配置
 │   ├── build.ps1                # 一键测试、编译、冒烟测试与打包脚本
 │   ├── build.rs                 # Tauri 构建脚本
