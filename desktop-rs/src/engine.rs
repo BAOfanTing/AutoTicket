@@ -5,7 +5,9 @@ pub use time_sync::{
     ClockSource, ProbeFuture, ReviewResult, TimeProbe, TimeProbeResponse, TimeSyncPolicy,
 };
 
-use crate::constants::{APP_VER_NO, BASE_URL, CHANNEL, DAILY_APP_VER_NO, EP_EXCHANGE, EP_QUERY};
+use crate::constants::{
+    insecure_tls_opt_in, APP_VER_NO, BASE_URL, CHANNEL, DAILY_APP_VER_NO, EP_EXCHANGE, EP_QUERY,
+};
 use crate::crypto::{
     build_signed_payload, decrypt_data2_with_key, des3_ecb_pkcs7_encrypt,
     parse_rsa_private_key_pem, parse_rsa_public_key_pem, prepare_rsa_sha256_signer, rand_str,
@@ -31,12 +33,18 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const MAX_RUN_COUNT: usize = 20;
-const DEFAULT_MIN_INTERVAL_MS: u64 = 150;
+pub const MAX_RUN_COUNT: usize = 50;
+pub const DEFAULT_MIN_INTERVAL_MS: u64 = 50;
+const DEFAULT_INTERVAL_MS: u64 = 100;
 const DEFAULT_HTTP_TIMEOUT_MS: u64 = 8_000;
 const DEFAULT_INFLIGHT_GRACE_MS: u64 = 1_500;
 const FINALIZE_LEAD: Duration = Duration::from_millis(2);
 const SPIN_WINDOW: Duration = Duration::from_millis(80);
+const OPTIMIZED_WAVE_START_MS: i64 = -50;
+const OPTIMIZED_DENSE_GAP_MS: i64 = 100;
+const OPTIMIZED_DENSE_SHOTS: usize = 10;
+const OPTIMIZED_TRANSITION_GAPS_MS: [i64; 2] = [250, 350];
+const OPTIMIZED_TAIL_GAP_MS: i64 = 500;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AccountCredentials {
@@ -90,6 +98,32 @@ pub enum WaveMode {
     Optimized,
 }
 
+impl WaveMode {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "standard" => Ok(Self::Standard),
+            "optimized" => Ok(Self::Optimized),
+            other => Err(format!(
+                "波次模式无效：{other:?}，仅支持 standard / optimized"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Optimized => "optimized",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "标准",
+            Self::Optimized => "优化",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TimelineConfig {
     pub main_sync_start_before_ms: u64,
@@ -130,7 +164,7 @@ impl Default for EngineConfig {
         Self {
             wave_mode: WaveMode::Optimized,
             run_count: 10,
-            interval_ms: 200,
+            interval_ms: DEFAULT_INTERVAL_MS,
             min_interval_ms: DEFAULT_MIN_INTERVAL_MS,
             max_in_flight: 12,
             advance_ms: 0,
@@ -153,6 +187,17 @@ struct SafeConfig {
     advance_ms: i64,
     target_successes: usize,
     inflight_grace_ms: u64,
+}
+
+impl SafeConfig {
+    /// Effective interval reported to stats: standard spacing in standard mode,
+    /// or the dense-phase gap in optimized mode (the user interval is ignored).
+    fn report_interval_ms(&self) -> u64 {
+        match self.wave_mode {
+            WaveMode::Standard => self.interval_ms,
+            WaveMode::Optimized => OPTIMIZED_DENSE_GAP_MS as u64,
+        }
+    }
 }
 
 impl EngineConfig {
@@ -222,6 +267,10 @@ pub struct GrabSuccessEvent {
     pub business_msg: String,
     pub raw_response: String,
     pub rtt_ms: Option<f64>,
+    pub wave_mode: WaveMode,
+    pub run_count: usize,
+    pub interval_ms: u64,
+    pub advance_ms: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -956,7 +1005,13 @@ fn build_launch_plan(
             .collect::<Vec<_>>(),
         WaveMode::Optimized => optimized_wave_offsets(config.run_count),
     };
-    enforce_min_interval(&mut offsets, config.min_interval_ms as i64);
+    let min_gap_ms = match config.wave_mode {
+        // Standard mode uses the user interval (already clamped to the 50ms floor).
+        WaveMode::Standard => config.min_interval_ms as i64,
+        // Optimized mode never stretches the wave by the user interval; only the hard 50ms floor applies.
+        WaveMode::Optimized => DEFAULT_MIN_INTERVAL_MS as i64,
+    };
+    enforce_min_interval(&mut offsets, min_gap_ms);
 
     let compensation_ms = -((min_rtt_ms.max(0.0) / 2.0).round() as i64) - config.advance_ms;
     offsets
@@ -972,29 +1027,24 @@ fn build_launch_plan(
 }
 
 fn optimized_wave_offsets(count: usize) -> Vec<i64> {
-    const START_OFFSET_MS: i64 = -50;
-    const DENSE_GAP_MS: i64 = 150;
-    const DENSE_SHOTS: usize = 5;
-    const TRANSITION_GAPS_MS: &[i64] = &[250, 350];
-    const TAIL_GAP_MS: i64 = 500;
-
+    let start_offset_ms = OPTIMIZED_WAVE_START_MS;
     if count == 0 {
         return Vec::new();
     }
 
     let mut offsets = Vec::with_capacity(count);
-    offsets.push(START_OFFSET_MS);
-    for _ in 1..count.min(DENSE_SHOTS) {
-        offsets.push(offsets.last().copied().unwrap_or(START_OFFSET_MS) + DENSE_GAP_MS);
+    offsets.push(start_offset_ms);
+    for _ in 1..count.min(OPTIMIZED_DENSE_SHOTS) {
+        offsets.push(offsets.last().copied().unwrap_or(start_offset_ms) + OPTIMIZED_DENSE_GAP_MS);
     }
-    for gap in TRANSITION_GAPS_MS {
+    for gap in OPTIMIZED_TRANSITION_GAPS_MS {
         if offsets.len() >= count {
             break;
         }
-        offsets.push(offsets.last().copied().unwrap_or(START_OFFSET_MS) + gap);
+        offsets.push(offsets.last().copied().unwrap_or(start_offset_ms) + gap);
     }
     while offsets.len() < count {
-        offsets.push(offsets.last().copied().unwrap_or(START_OFFSET_MS) + TAIL_GAP_MS);
+        offsets.push(offsets.last().copied().unwrap_or(start_offset_ms) + OPTIMIZED_TAIL_GAP_MS);
     }
     offsets
 }
@@ -1146,6 +1196,7 @@ impl Shared {
                 diagnostic.circuit_breaker_tripped = tripped_target;
                 success_count.fetch_add(1, Ordering::Relaxed);
 
+                let safe = self.config.safe();
                 let success = GrabSuccessEvent {
                     account_id: self.account_id.clone(),
                     request_id: launch.request_id.clone(),
@@ -1155,6 +1206,10 @@ impl Shared {
                     business_msg: parsed.msg.clone(),
                     raw_response: parsed.raw.clone(),
                     rtt_ms: Some(rtt_ms),
+                    wave_mode: safe.wave_mode,
+                    run_count: safe.run_count,
+                    interval_ms: safe.report_interval_ms(),
+                    advance_ms: safe.advance_ms,
                 };
                 if let Some(sender) = events {
                     let _ = sender.send(EngineEvent::Success(success));
@@ -1438,8 +1493,7 @@ pub fn build_exchange_client() -> Result<Client, String> {
 }
 
 fn build_exchange_client_with_timeout(timeout_ms: u64) -> Result<Client, String> {
-    Client::builder()
-        .danger_accept_invalid_certs(true)
+    let mut builder = Client::builder()
         .http1_only()
         .tcp_nodelay(true)
         .pool_idle_timeout(Duration::from_secs(90))
@@ -1447,7 +1501,11 @@ fn build_exchange_client_with_timeout(timeout_ms: u64) -> Result<Client, String>
         .gzip(true)
         .deflate(true)
         .timeout(Duration::from_millis(timeout_ms.max(1)))
-        .connect_timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(8));
+    if insecure_tls_opt_in() {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    builder
         .build()
         .map_err(|error| format!("初始化抢券 HTTP 客户端失败: {error}"))
 }

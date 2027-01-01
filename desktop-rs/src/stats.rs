@@ -113,6 +113,50 @@ pub async fn report_offline(
     report_online(client, api_base, base_client_id, "close", account_key).await
 }
 
+/// Optional strategy metadata attached to a successful grab report.
+/// Contains no account identity fields; only anonymous strategy/shape data.
+#[derive(Debug, Clone, Default)]
+pub struct GrabReportStrategy {
+    pub wave_mode: String,
+    pub run_count: usize,
+    pub interval_ms: u64,
+    pub advance_ms: i64,
+    pub shot_index: usize,
+    pub rtt_ms: Option<f64>,
+}
+
+/// Builds the `/api/v1/grab` payload. Strategy fields are optional and only
+/// included when present; old servers can ignore them.
+pub fn build_grab_payload(
+    client_id: &str,
+    exchange_id: &str,
+    account_key: &str,
+    request_id: &str,
+    strategy: Option<&GrabReportStrategy>,
+) -> Value {
+    let scoped = get_scoped_client_id(client_id, account_key);
+    let mut payload = json!({
+        "client_id": scoped,
+        "exchange_id": exchange_id,
+        "request_id": request_id,
+    });
+    if let (Some(map), Some(strategy)) = (payload.as_object_mut(), strategy) {
+        if !strategy.wave_mode.trim().is_empty() {
+            map.insert("wave_mode".to_string(), json!(strategy.wave_mode));
+        }
+        map.insert("run_count".to_string(), json!(strategy.run_count));
+        map.insert("interval_ms".to_string(), json!(strategy.interval_ms));
+        map.insert("advance_ms".to_string(), json!(strategy.advance_ms));
+        map.insert("shot_index".to_string(), json!(strategy.shot_index));
+        if let Some(rtt_ms) = strategy.rtt_ms {
+            if rtt_ms.is_finite() {
+                map.insert("rtt_ms".to_string(), json!(rtt_ms));
+            }
+        }
+    }
+    payload
+}
+
 pub fn spawn_report_grab(
     client: Client,
     api_base: String,
@@ -129,6 +173,7 @@ pub fn spawn_report_grab(
         exchange_id,
         account_key,
         request_id,
+        None,
     );
 }
 
@@ -143,18 +188,20 @@ pub fn spawn_report_grab_with_request_id(
     exchange_id: String,
     account_key: String,
     request_id: String,
+    strategy: Option<GrabReportStrategy>,
 ) {
     if api_base.trim().is_empty() {
         return;
     }
-    let scoped = get_scoped_client_id(&base_client_id, &account_key);
 
     tokio::spawn(async move {
-        let payload = json!({
-            "client_id": scoped,
-            "exchange_id": exchange_id,
-            "request_id": request_id,
-        });
+        let payload = build_grab_payload(
+            &base_client_id,
+            &exchange_id,
+            &account_key,
+            &request_id,
+            strategy.as_ref(),
+        );
         for &delay in std::iter::once(&0_u64).chain(RETRY_DELAYS_SECS.iter()) {
             if delay > 0 {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
@@ -232,5 +279,47 @@ mod tests {
         assert!(report_online(&client, "http://127.0.0.1:9", "abc", "open", "u1")
             .await
             .is_none());
+    }
+
+    #[test]
+    fn test_grab_payload_includes_optional_strategy_fields_without_identity() {
+        let strategy = GrabReportStrategy {
+            wave_mode: "optimized".to_string(),
+            run_count: 10,
+            interval_ms: 100,
+            advance_ms: 15,
+            shot_index: 3,
+            rtt_ms: Some(182.5),
+        };
+        let payload = build_grab_payload(
+            "abcdef1234567890abcdef1234567890",
+            "10",
+            "account-a",
+            "g-123",
+            Some(&strategy),
+        );
+        assert_eq!(payload["exchange_id"], "10");
+        assert_eq!(payload["request_id"], "g-123");
+        assert_eq!(payload["wave_mode"], "optimized");
+        assert_eq!(payload["run_count"], 10);
+        assert_eq!(payload["interval_ms"], 100);
+        assert_eq!(payload["advance_ms"], 15);
+        assert_eq!(payload["shot_index"], 3);
+        assert_eq!(payload["rtt_ms"], 182.5);
+        assert!(payload["client_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("abcdef1234567890abcdef1234567890-account-a"));
+        for forbidden in ["login_name", "user_id", "ses_id", "phone", "name"] {
+            assert!(payload.get(forbidden).is_none(), "unexpected field {forbidden}");
+        }
+        let raw = payload.to_string();
+        assert!(!raw.contains("13800138000"));
+        assert!(!raw.contains("ses_xyz"));
+
+        let legacy = build_grab_payload("base", "9", "", "g-old", None);
+        assert_eq!(legacy["client_id"], "base");
+        assert!(legacy.get("wave_mode").is_none());
+        assert!(legacy.get("rtt_ms").is_none());
     }
 }

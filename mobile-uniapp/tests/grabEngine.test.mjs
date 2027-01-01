@@ -3,14 +3,19 @@ import assert from 'node:assert/strict'
 import { ENDPOINTS } from '../src/services/constants.js'
 import {
   ClockSource,
+  DEFAULT_MIN_INTERVAL_MS,
+  MAX_RUN_COUNT,
   TerminalReason,
+  WaveMode,
   buildLaunchPlan,
   calibrateMain,
   classifyBusinessResponse,
   createClockAnchor,
   detectSecondEdge,
+  effectiveIntervalMs,
   localMsAt,
   monotonicNow,
+  normalizeSafeConfig,
   optimizedWaveOffsets,
   reviewClock,
   selectMinRttSample
@@ -90,21 +95,57 @@ function baseOptions(transport, overrides = {}) {
 }
 
 test('波次排班前密后疏且 10/20 枪相邻间隔严格非递减', () => {
-  assert.deepEqual(
-    optimizedWaveOffsets(10),
-    [-50, 100, 250, 400, 550, 800, 1150, 1650, 2150, 2650]
-  )
+  const expectedDense = [-50, 50, 150, 250, 350, 450, 550, 650, 750, 850]
+  assert.deepEqual(optimizedWaveOffsets(10), expectedDense)
+  assert.ok(optimizedWaveOffsets(10)[9] - optimizedWaveOffsets(10)[0] <= 1000)
   for (const count of [10, 20]) {
     const offsets = optimizedWaveOffsets(count)
     assert.equal(offsets.length, count)
-    assert.deepEqual(offsets.slice(0, 5), [-50, 100, 250, 400, 550])
+    assert.deepEqual(offsets.slice(0, 10), expectedDense)
     const gaps = offsets.slice(1).map((value, index) => value - offsets[index])
-    assert.ok(gaps.every((gap) => gap >= 150))
+    assert.ok(gaps.every((gap) => gap >= 100))
     for (let index = 1; index < gaps.length; index += 1) {
       assert.ok(gaps[index] >= gaps[index - 1], `gaps=${gaps}`)
     }
-    assert.ok(offsets.some((offset) => offset >= 2500 && offset <= 3000))
+    if (count === 20) {
+      assert.deepEqual(
+        offsets.slice(10),
+        [1100, 1450, 1950, 2450, 2950, 3450, 3950, 4450, 4950, 5450]
+      )
+    }
   }
+})
+
+test('运行次数上限 50、硬性最小间隔 50ms，优化模式不受用户间隔拉长', () => {
+  assert.equal(MAX_RUN_COUNT, 50)
+  assert.equal(DEFAULT_MIN_INTERVAL_MS, 50)
+
+  const clamped = normalizeSafeConfig({
+    waveMode: 'standard',
+    runCount: 999,
+    intervalMs: 1,
+    minIntervalMs: 0
+  })
+  assert.equal(clamped.runCount, 50)
+  assert.equal(clamped.minIntervalMs, 50)
+  assert.equal(clamped.intervalMs, 50)
+  const standardPlan = buildLaunchPlan({
+    waveMode: 'standard',
+    runCount: 3,
+    intervalMs: 10,
+    minIntervalMs: 1
+  }, 0, 0, () => 'id')
+  assert.deepEqual(standardPlan.map((item) => item.offsetMs), [0, 50, 100])
+
+  const optimizedPlan = buildLaunchPlan({
+    waveMode: 'optimized',
+    runCount: 4,
+    intervalMs: 900,
+    minIntervalMs: 900
+  }, 0, 0, () => 'id')
+  assert.deepEqual(optimizedPlan.map((item) => item.offsetMs), [-50, 50, 150, 250])
+  assert.equal(effectiveIntervalMs(WaveMode.Optimized, 900), 100)
+  assert.equal(effectiveIntervalMs(WaveMode.Standard, 900), 900)
 })
 
 test('999992 每天最多兑换识别为 limit_reached 终态', () => {
@@ -345,9 +386,43 @@ test('并发两枪同时成功生成两个独立成功事件与唯一 request_id
   assert.equal(successes.length, 2)
   assert.equal(new Set(successes.map((item) => item.requestId)).size, 2)
   assert.equal(summary.breakerReason, TerminalReason.SuccessTargetReached)
+  for (const success of successes) {
+    assert.equal(success.waveMode, 'standard')
+    assert.equal(success.runCount, 2)
+    assert.equal(success.intervalMs, 150)
+    assert.equal(success.advanceMs, 0)
+    assert.ok(success.shotIndex >= 1)
+    assert.equal(typeof success.rttMs, 'number')
+  }
 })
 
-test('标准固定间隔与 RTT 单程提前量补偿', () => {
+test('优化模式成功事件携带策略字段且忽略用户间隔', async () => {
+  const successes = []
+  const { transport } = makeTransport(() => ({
+    promise: Promise.resolve(exchangeMeta('兑换成功', '0')),
+    abort() {}
+  }))
+  const run = runGrabEngine(baseOptions(transport, {
+    waveMode: 'optimized',
+    runCount: 3,
+    intervalMs: 900,
+    minIntervalMs: 900,
+    targetSuccesses: 1,
+    onSuccess: (event) => successes.push(event)
+  }))
+  const summary = await run.promise
+
+  assert.equal(summary.successCount, 1)
+  assert.equal(successes.length, 1)
+  assert.equal(successes[0].waveMode, 'optimized')
+  assert.equal(successes[0].runCount, 3)
+  assert.equal(successes[0].intervalMs, 100)
+  assert.equal(successes[0].advanceMs, 0)
+  assert.equal(successes[0].shotIndex, 1)
+  assert.equal(typeof successes[0].rttMs, 'number')
+})
+
+test('标准固定间隔与 RTT 单程提前量补偿（50ms 硬下限）', () => {
   const plan = buildLaunchPlan({
     waveMode: 'standard',
     runCount: 4,
@@ -356,6 +431,43 @@ test('标准固定间隔与 RTT 单程提前量补偿', () => {
     advanceMs: 20
   }, 100, 1_700_000_000_000, () => 'id')
   const gaps = plan.slice(1).map((item, index) => item.offsetMs - plan[index].offsetMs)
-  assert.deepEqual(gaps, [150, 150, 150])
-  assert.deepEqual(plan.map((item) => item.offsetMs), [-70, 80, 230, 380])
+  assert.deepEqual(gaps, [100, 100, 100])
+  assert.deepEqual(plan.map((item) => item.offsetMs), [-70, 30, 130, 230])
+})
+
+test('statsService.reportGrab 透传可选策略字段并过滤身份信息', async () => {
+  const requests = []
+  globalThis.uni = {
+    getStorageSync: () => ({}),
+    setStorageSync: () => {},
+    request: (options) => {
+      requests.push(options)
+      options.success({ data: { code: 0, data: {} } })
+    }
+  }
+  const { reportGrab } = await import('../src/services/statsService.js')
+  await reportGrab('10', 'account-key', 'g-123', {
+    wave_mode: 'optimized',
+    run_count: 10,
+    interval_ms: 100,
+    advance_ms: 0,
+    shot_index: 2,
+    rtt_ms: 88.5,
+    login_name: '13800138000',
+    user_id: 'user-1',
+    ses_id: 'ses-1'
+  })
+  assert.equal(requests.length, 1)
+  const payload = requests[0].data
+  assert.equal(payload.exchange_id, '10')
+  assert.equal(payload.request_id, 'g-123')
+  assert.equal(payload.wave_mode, 'optimized')
+  assert.equal(payload.run_count, 10)
+  assert.equal(payload.interval_ms, 100)
+  assert.equal(payload.advance_ms, 0)
+  assert.equal(payload.shot_index, 2)
+  assert.equal(payload.rtt_ms, 88.5)
+  assert.equal(payload.login_name, undefined)
+  assert.equal(payload.user_id, undefined)
+  assert.equal(payload.ses_id, undefined)
 })

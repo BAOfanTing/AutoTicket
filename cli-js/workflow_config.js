@@ -80,7 +80,10 @@ module.exports = {
     // 请求配置
     request: {
         timeout: 5000,
-        retryDelay: 1000
+        retryDelay: 1000,
+        // AutoTicket.js 持续请求间隔（毫秒）：默认 100ms，硬性下限 50ms（配置低于下限按 50ms 处理）
+        requestIntervalMs: 100,
+        minRequestIntervalMs: 50
     },
     
     // 导出工具函数

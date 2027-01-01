@@ -354,6 +354,50 @@ html, body {
   padding: 3px 7px;
 }
 
+.form-control:disabled {
+  background: #f1f3f4;
+  color: #9aa0a6;
+  cursor: not-allowed;
+}
+
+.form-item-wave {
+  grid-column: 1 / -1;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.form-item-wave .form-label {
+  flex: 0 0 auto;
+}
+
+.wave-mode-bar {
+  display: inline-grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  width: 160px;
+  padding: 3px;
+  border-radius: 8px;
+  background: #f1f3f4;
+  flex: 0 0 auto;
+}
+
+.wave-mode-bar .seg-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.wave-mode-hint {
+  flex: 1;
+  min-width: 180px;
+  color: #5f6368;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .coupon-picker {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1006,6 +1050,19 @@ html, body {
     height: 30px;
   }
 
+  .form-item-wave {
+    gap: 6px 8px;
+  }
+
+  .wave-mode-bar {
+    width: 140px;
+  }
+
+  .wave-mode-hint {
+    flex-basis: 100%;
+    min-width: 0;
+  }
+
   .button-row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
@@ -1337,6 +1394,19 @@ html, body {
 
   .coupon-picker {
     height: 52px;
+  }
+
+  .form-item-wave {
+    gap: 8px;
+  }
+
+  .wave-mode-bar {
+    width: 170px;
+  }
+
+  .wave-mode-hint {
+    flex-basis: 100%;
+    min-width: 0;
   }
 
   .coupon-pick-card {

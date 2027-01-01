@@ -9,6 +9,27 @@ const { encryptRequest, isSlowResponse } = require('./encrypt_rsa.js');
 const DINGTALK_CONFIG = require('./dingtalk_config.js');
 const WORKFLOW_CONFIG = require('./workflow_config.js');
 
+const HARD_MIN_REQUEST_INTERVAL_MS = 50;
+const DEFAULT_REQUEST_INTERVAL_MS = 100;
+
+/**
+ * 解析持续请求间隔：默认 100ms，硬性下限 50ms。
+ * 可通过 workflow_config.js 的 request.requestIntervalMs / minRequestIntervalMs 调整，
+ * 但任何配置都不会低于 50ms 硬下限。
+ */
+function resolveRequestIntervalMs(requestConfig = WORKFLOW_CONFIG.request || {}) {
+    const configuredMin = Number(requestConfig.minRequestIntervalMs);
+    const minInterval = Math.max(
+        HARD_MIN_REQUEST_INTERVAL_MS,
+        Number.isFinite(configuredMin) ? Math.round(configuredMin) : HARD_MIN_REQUEST_INTERVAL_MS
+    );
+    const configuredInterval = Number(requestConfig.requestIntervalMs);
+    const interval = Number.isFinite(configuredInterval) && configuredInterval > 0
+        ? Math.round(configuredInterval)
+        : DEFAULT_REQUEST_INTERVAL_MS;
+    return Math.max(minInterval, interval);
+}
+
 // 构建请求参数
 function buildExchangeParams() {
     return {
@@ -473,9 +494,10 @@ function displayPerformanceStats(stats) {
  */
 async function main() {
     const scriptStartTime = Date.now();
+    const requestIntervalMs = resolveRequestIntervalMs();
     console.log('🚀 持续请求脚本 - 直到出现"兑换成功"或"手慢了"');
     console.log('='.repeat(60));
-    console.log('⚡ 固定延迟: 100ms');
+    console.log(`⚡ 请求间隔: ${requestIntervalMs}ms（默认 100ms，硬性下限 ${HARD_MIN_REQUEST_INTERVAL_MS}ms）`);
     console.log('🔄 将持续请求直到返回包中出现"兑换成功"或"手慢了"');
     console.log('⚠️  忽略404、502等HTTP错误，继续重试');
     console.log('='.repeat(60));
@@ -520,10 +542,10 @@ async function main() {
             }
         }
         
-        // 无论什么错误都继续重试，固定延迟100ms
+        // 无论什么错误都继续重试；间隔可配置，默认100ms，硬性下限50ms
         if (!foundFinalResponse) {
-            console.log(`⏳ 第${attempt}次请求完成，等待100ms后继续...`);
-            await new Promise(resolve => setTimeout(resolve, 100));
+            console.log(`⏳ 第${attempt}次请求完成，等待${requestIntervalMs}ms后继续...`);
+            await new Promise(resolve => setTimeout(resolve, requestIntervalMs));
         }
         
         // 重新构建参数以更新时间戳
@@ -604,4 +626,4 @@ if (require.main === module) {
     main().catch(console.error);
 }
 
-module.exports = { main };
+module.exports = { main, resolveRequestIntervalMs };

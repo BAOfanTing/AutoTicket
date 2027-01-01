@@ -14,6 +14,7 @@ _*.sh
 _*.cmd
 /web/
 desktop-rs/target/
+desktop-rs/.cargo/
 mobile-uniapp.zip
 .hbuilderx/
 desktop-rs/gen/android/.gradle/

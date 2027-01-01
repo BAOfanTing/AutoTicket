@@ -21,12 +21,36 @@ if (-not $env:CARGO_TARGET_DIR) {
     }
 }
 
+function Get-DefaultVersion {
+    $ConstantsPath = Join-Path $DesktopRsDir "src\constants.rs"
+    if (Test-Path $ConstantsPath) {
+        $match = Select-String -Path $ConstantsPath -Pattern 'pub const DEFAULT_VERSION: &str = "([^"]+)"' | Select-Object -First 1
+        if ($match) { return $match.Matches[0].Groups[1].Value.Trim() }
+    }
+    $TauriConfPath = Join-Path $DesktopRsDir "tauri.conf.json"
+    if (Test-Path $TauriConfPath) {
+        try {
+            $conf = Get-Content -Raw -Path $TauriConfPath -Encoding UTF8 | ConvertFrom-Json
+            if ($conf.version) { return ([string]$conf.version).Trim() }
+        } catch {}
+    }
+    $CargoTomlPath = Join-Path $DesktopRsDir "Cargo.toml"
+    if (Test-Path $CargoTomlPath) {
+        $match = Select-String -Path $CargoTomlPath -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+        if ($match) { return $match.Matches[0].Groups[1].Value.Trim() }
+    }
+    return ""
+}
+
 $CleanVersion = $Version.Trim() -replace '^[vV]', ''
 if ($CleanVersion) {
     $env:AUTOTICKET_VERSION = $CleanVersion
 } else {
     Remove-Item Env:AUTOTICKET_VERSION -ErrorAction SilentlyContinue
-    $CleanVersion = "2.0.1"
+    $CleanVersion = Get-DefaultVersion
+    if (-not $CleanVersion) {
+        throw "无法从 desktop-rs/src/constants.rs、tauri.conf.json 或 Cargo.toml 读取默认版本号，请使用 -Version 指定"
+    }
 }
 
 Write-Host "[1/4] 运行 Rust 单元测试..."

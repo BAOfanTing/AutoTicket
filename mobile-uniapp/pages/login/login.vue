@@ -170,7 +170,7 @@ function saveLoginToProfile(loginName, userId, sesId, extra = {}) {
       id: 'profile_' + Date.now() + '_' + profiles.length,
       name: `账号${profiles.length + 1}`,
       auth: { loginName: '', userId: '', sesId: '', isLoggedIn: false, displayName: '', remainIntegral: 0 },
-      config: { exchangeId: '10', runTime: '', runCount: '10', timeSleep: '0.2' },
+      config: { exchangeId: '10', runTime: '', runCount: '10', timeSleep: '0.1', waveMode: 'optimized' },
       state: { running: false, stopRequested: false, dailyTaskRunning: false, dailyTaskDone: false, dailyTaskDoneDate: '', timerId: null },
       logs: []
     })

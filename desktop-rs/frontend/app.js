@@ -15,6 +15,8 @@
   let contextTargetIndex = null;
   let successBannerTimer = null;
   const couponPickButtons = Array.from(document.querySelectorAll('.coupon-pick-card'));
+  const waveModeButtons = Array.from(document.querySelectorAll('.wave-mode-btn'));
+  let currentWaveMode = 'optimized';
 
   const el = {
     versionLabel: document.getElementById('versionLabel'),
@@ -31,6 +33,7 @@
     runTimeInput: document.getElementById('runTimeInput'),
     runCountInput: document.getElementById('runCountInput'),
     timeSleepInput: document.getElementById('timeSleepInput'),
+    waveModeHint: document.getElementById('waveModeHint'),
     startBtn: document.getElementById('startBtn'),
     stopBtn: document.getElementById('stopBtn'),
     dailyTaskBtn: document.getElementById('dailyTaskBtn'),
@@ -314,13 +317,34 @@
     }
   }
 
+  function normalizeWaveMode(value) {
+    return value === 'standard' ? 'standard' : 'optimized';
+  }
+
+  function applyWaveModeUI() {
+    const mode = normalizeWaveMode(currentWaveMode);
+    waveModeButtons.forEach((btn) => {
+      const active = btn.dataset.waveMode === mode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    el.timeSleepInput.disabled = mode !== 'standard';
+    if (el.waveModeHint) {
+      el.waveModeHint.textContent = mode === 'standard'
+        ? '标准模式：按运行间隔等间隔发射（最小 0.05 秒）'
+        : '优化模式自动排班：前 10 枪约 100ms 间隔，50ms 起发/下限；运行间隔不参与排班';
+    }
+  }
+
   function syncFormFromProfile(resetRunTime) {
     const p = getActiveProfile();
     if (!p) return;
     el.exchangeIdSelect.value = (p.config && p.config.exchange_id) || '10';
     syncCouponPicker();
     el.runCountInput.value = (p.config && p.config.run_count) || '10';
-    el.timeSleepInput.value = (p.config && p.config.time_sleep) || '0.2';
+    el.timeSleepInput.value = (p.config && p.config.time_sleep) || '0.1';
+    currentWaveMode = normalizeWaveMode(p.config && p.config.wave_mode);
+    applyWaveModeUI();
     if (resetRunTime || !el.runTimeInput.value.trim()) {
       el.runTimeInput.value = appState.default_run_time || '';
     }
@@ -536,6 +560,7 @@
         runTime: el.runTimeInput.value,
         runCount: el.runCountInput.value,
         timeSleep: el.timeSleepInput.value,
+        waveMode: normalizeWaveMode(currentWaveMode),
       });
       appState = nextState;
     } catch (_) {}
@@ -550,6 +575,15 @@
       persistConfigInputs();
     });
   });
+  waveModeButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = normalizeWaveMode(btn.dataset.waveMode);
+      if (mode === currentWaveMode) return;
+      currentWaveMode = mode;
+      applyWaveModeUI();
+      persistConfigInputs();
+    });
+  });
   el.runTimeInput.addEventListener('change', persistConfigInputs);
   el.runCountInput.addEventListener('input', persistConfigInputs);
   el.timeSleepInput.addEventListener('input', persistConfigInputs);
@@ -561,6 +595,7 @@
         runTime: el.runTimeInput.value,
         runCount: el.runCountInput.value,
         timeSleep: el.timeSleepInput.value,
+        waveMode: normalizeWaveMode(currentWaveMode),
       });
       applyState(nextState, false);
     } catch (err) {

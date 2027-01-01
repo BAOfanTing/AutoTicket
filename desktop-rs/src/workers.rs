@@ -17,9 +17,10 @@ use crate::api::{
 use crate::config::{get_next_run_time, save_config, AppConfig};
 use crate::constants::CURRENT_VERSION;
 use crate::engine::{
-    AccountCredentials, EngineConfig, EngineEndpoints, EngineEvent, GrabEngine,
+    AccountCredentials, EngineConfig, EngineEndpoints, EngineEvent, GrabEngine, WaveMode,
+    DEFAULT_MIN_INTERVAL_MS, MAX_RUN_COUNT,
 };
-use crate::stats::{self, StatsSnapshot};
+use crate::stats::{self, GrabReportStrategy, StatsSnapshot};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LogEventPayload {
@@ -125,6 +126,7 @@ pub fn spawn_exchange_worker(
     ses_id: String,
     exchange_id: String,
     run_time: NaiveDateTime,
+    wave_mode: WaveMode,
     run_count: usize,
     time_sleep_secs: f64,
     stop_flag: Arc<AtomicBool>,
@@ -134,14 +136,25 @@ pub fn spawn_exchange_worker(
         {
             let _ = crate::mobile::set_keep_screen_on(&app, true);
         }
-        let effective_run_count = run_count.clamp(1, 20);
+        let effective_run_count = run_count.clamp(1, MAX_RUN_COUNT);
+        let interval_ms = ((time_sleep_secs.max(0.0) * 1_000.0).round() as u64)
+            .max(DEFAULT_MIN_INTERVAL_MS);
+        let mode_detail = match wave_mode {
+            WaveMode::Standard => format!("标准模式，等间隔 {}ms", interval_ms),
+            WaveMode::Optimized => {
+                "优化模式，前 10 枪约 100ms 间隔，-50ms 起发（50ms 硬下限），运行间隔不参与排波"
+                    .to_string()
+            }
+        };
         emit_log(
             &app,
             &owner,
             &format!(
-                "程序已启动，将在 {} 执行兑换任务，共执行 {} 次。",
+                "程序已启动，将在 {} 执行兑换任务，共执行 {} 次，波次模式：{}（{}）。",
                 run_time.format("%Y-%m-%d %H:%M:%S"),
-                effective_run_count
+                effective_run_count,
+                wave_mode.label(),
+                mode_detail
             ),
         );
         let target_server_ms = run_time
@@ -149,11 +162,11 @@ pub fn spawn_exchange_worker(
             .single()
             .map(|value| value.timestamp_millis())
             .unwrap_or_else(|| run_time.and_utc().timestamp_millis());
-        let interval_ms = (time_sleep_secs.max(0.0) * 1_000.0).round() as u64;
         let engine_config = EngineConfig {
+            wave_mode,
             run_count: effective_run_count,
             interval_ms,
-            min_interval_ms: interval_ms.max(150),
+            min_interval_ms: DEFAULT_MIN_INTERVAL_MS,
             max_in_flight: 12,
             ..EngineConfig::default()
         };
@@ -225,6 +238,14 @@ pub fn spawn_exchange_worker(
                                 let cfg = cfg_arc.read().await;
                                 (cfg.stats_api_base.clone(), cfg.client_id.clone())
                             };
+                            let strategy = GrabReportStrategy {
+                                wave_mode: success.wave_mode.as_str().to_string(),
+                                run_count: success.run_count,
+                                interval_ms: success.interval_ms,
+                                advance_ms: success.advance_ms,
+                                shot_index: success.shot_index,
+                                rtt_ms: success.rtt_ms,
+                            };
                             stats::spawn_report_grab_with_request_id(
                                 stats_client.clone(),
                                 api_base,
@@ -232,6 +253,7 @@ pub fn spawn_exchange_worker(
                                 success.exchange_id,
                                 event_account_key.clone(),
                                 success.request_id,
+                                Some(strategy),
                             );
                         }
                         EngineEvent::CircuitOpened {

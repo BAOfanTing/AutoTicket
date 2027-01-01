@@ -96,15 +96,34 @@
         <input v-model="form.runTime" class="input" placeholder="YYYY-MM-DD HH:MM:SS" placeholder-style="color:#5f6368;" />
       </view>
 
+      <!-- 波次模式 -->
+      <view class="field">
+        <text class="label">波次模式</text>
+        <picker mode="selector" :range="waveModeOptions" range-key="label" :value="waveModeIndex" @change="onWaveModeChange">
+          <view class="input picker">
+            <text class="input-value">{{ waveModeOptions[waveModeIndex].label }}</text>
+            <text class="picker-arrow">▾</text>
+          </view>
+        </picker>
+        <text class="wave-mode-hint">{{ waveModeHint }}</text>
+      </view>
+
       <!-- 运行次数与间隔（并列布局） -->
       <view class="field inline">
         <view class="half">
           <text class="label">运行次数</text>
-          <input v-model="form.runCount" class="input" placeholder="次数" placeholder-style="color:#5f6368;" />
+          <input v-model="form.runCount" class="input" placeholder="1~50 次" placeholder-style="color:#5f6368;" />
         </view>
         <view class="half">
           <text class="label">运行间隔(秒)</text>
-          <input v-model="form.timeSleep" class="input" placeholder="间隔" placeholder-style="color:#5f6368;" />
+          <input
+            v-model="form.timeSleep"
+            class="input"
+            :disabled="form.waveMode !== 'standard'"
+            :class="{ 'input-disabled': form.waveMode !== 'standard' }"
+            placeholder=">= 0.05 秒"
+            placeholder-style="color:#5f6368;"
+          />
         </view>
       </view>
 
@@ -132,6 +151,10 @@
         <view class="stat-card">
           <text class="stat-label">在线人数</text>
           <text class="stat-value" style="color:#1e8e3e;">{{ statsOnline }}</text>
+        </view>
+        <view class="stat-card">
+          <text class="stat-label">今日访问</text>
+          <text class="stat-value">{{ statsVisits }}</text>
         </view>
         <view class="stat-card">
           <text class="stat-label">2元券</text>
@@ -288,7 +311,8 @@ const form = reactive({
   exchangeId: '10',
   runTime: getNextRunTime(),
   runCount: '10',
-  timeSleep: '0.2'
+  timeSleep: '0.1',
+  waveMode: 'optimized'
 })
 
 /** 优惠券面额选项 */
@@ -300,9 +324,24 @@ const exchangeOptions = [
 /** 当前选中的优惠券面额索引 */
 const exchangeIndex = ref(1)
 
+/** 波次模式选项（默认优化） */
+const waveModeOptions = [
+  { label: '优化（自动排班）', value: 'optimized' },
+  { label: '标准（等间隔）', value: 'standard' }
+]
+const waveModeIndex = ref(0)
+const waveModeHint = computed(() => form.waveMode === 'standard'
+  ? '标准模式：按运行间隔等间隔发射，最小 0.05 秒'
+  : '优化模式自动排班：前 10 枪约 100ms 间隔，50ms 起发/下限；运行间隔不参与排班')
+
+function normalizeWaveMode(value) {
+  return value === 'standard' ? 'standard' : 'optimized'
+}
+
 // ==================== 实时统计（全局共享） ====================
 const statsEnabled = isStatsEnabled()
 const statsOnline = ref(0)
+const statsVisits = ref(0)
 const statsType9 = ref(0)
 const statsType10 = ref(0)
 const statsType11 = ref(0)
@@ -370,7 +409,8 @@ function createEmptyProfile() {
       exchangeId: '10',
       runTime: getNextRunTime(),
       runCount: '10',
-      timeSleep: '0.2'
+      timeSleep: '0.1',
+      waveMode: 'optimized'
     },
     state: {
       running: false,
@@ -475,7 +515,9 @@ function syncFormFromProfile() {
     form.exchangeId = '10'
     form.runTime = getNextRunTime()
     form.runCount = '10'
-    form.timeSleep = '0.2'
+    form.timeSleep = '0.1'
+    form.waveMode = 'optimized'
+    waveModeIndex.value = 0
     remainIntegral.value = 0
     return
   }
@@ -486,11 +528,14 @@ function syncFormFromProfile() {
   form.exchangeId = p.config.exchangeId || '10'
   form.runTime = p.config.runTime || getNextRunTime()
   form.runCount = p.config.runCount || '10'
-  form.timeSleep = p.config.timeSleep || '0.2'
+  form.timeSleep = p.config.timeSleep || '0.1'
+  form.waveMode = normalizeWaveMode(p.config.waveMode)
 
   // 同步 exchangeIndex
   const idx = exchangeOptions.findIndex(item => item.value === form.exchangeId)
   exchangeIndex.value = idx >= 0 ? idx : 1
+  const modeIdx = waveModeOptions.findIndex(item => item.value === form.waveMode)
+  waveModeIndex.value = modeIdx >= 0 ? modeIdx : 0
 
   // 同步该账号自己的积分
   remainIntegral.value = Number(p.auth.remainIntegral || 0)
@@ -513,6 +558,7 @@ function syncProfileFromForm() {
   p.config.runTime = form.runTime
   p.config.runCount = form.runCount
   p.config.timeSleep = form.timeSleep
+  p.config.waveMode = normalizeWaveMode(form.waveMode)
 
   saveProfiles(profiles.value)
 }
@@ -583,11 +629,17 @@ async function startProgram() {
 
   try {
     syncProfileFromForm()
-    const { runCount, timeSleep, runDate } = validateInputs()
+    const { runCount, timeSleep, waveMode, runDate } = validateInputs()
 
     p.state.stopRequested = false
     p.state.running = true
-    appendLog(`程序已启动，将在 ${form.runTime} 执行高精度抢券，共 ${runCount} 枪`, ownerProfile)
+    const waveLabel = waveMode === 'standard'
+      ? `标准模式，间隔 ${timeSleep} 秒`
+      : '优化模式，前 10 枪约 100ms 间隔'
+    appendLog(
+      `程序已启动，将在 ${form.runTime} 执行高精度抢券，共 ${runCount} 枪（波次模式：${waveLabel}）`,
+      ownerProfile
+    )
 
     const accountKey = ownerProfile.auth.userId || ownerProfile.auth.loginName
     const runKey = grabRunKey(ownerProfile)
@@ -602,12 +654,19 @@ async function startProgram() {
       runCount,
       timeSleep,
       targetServerMs: runDate.getTime(),
-      waveMode: 'optimized',
+      waveMode,
       targetSuccesses: 1,
       crypto: grabCrypto,
       onLog: (message) => appendLog(message, ownerProfile),
       onSuccess: (success) => {
-        reportGrab(success.exchangeId, accountKey, success.requestId)
+        reportGrab(success.exchangeId, accountKey, success.requestId, {
+          wave_mode: success.waveMode,
+          run_count: success.runCount,
+          interval_ms: success.intervalMs,
+          advance_ms: success.advanceMs,
+          shot_index: success.shotIndex,
+          rtt_ms: success.rttMs
+        })
         appendLog(
           `🎉 抢到票了！request_id=${success.requestId}，正在上报统计...`,
           ownerProfile
@@ -740,28 +799,60 @@ function validateInputs() {
   const p = currentProfile.value
   if (!p) throw new Error('请先创建账号')
 
-  const { loginName, sesId, exchangeId, runTime, runCount, timeSleep } = form
-  if (!loginName || !sesId || !exchangeId || !runTime || !runCount || !timeSleep) {
+  const { loginName, sesId, exchangeId, runTime, runCount, timeSleep, waveMode } = form
+  const mode = normalizeWaveMode(waveMode)
+  if (
+    !loginName ||
+    !sesId ||
+    !exchangeId ||
+    !runTime ||
+    !runCount ||
+    (mode === 'standard' && !String(timeSleep ?? '').trim())
+  ) {
     throw new Error('所有字段都必须填写')
   }
 
   const countNum = Number(runCount)
-  const sleepNum = Number(timeSleep)
-  if (!Number.isFinite(countNum) || countNum <= 0 || countNum > 20) {
-    throw new Error('运行次数必须是 1~20 之间的正整数')
+  if (!Number.isFinite(countNum) || !Number.isInteger(countNum) || countNum < 1 || countNum > 50) {
+    throw new Error('运行次数必须是 1~50 之间的正整数')
   }
-  if (!Number.isFinite(sleepNum) || sleepNum < 0.15) {
-    throw new Error('运行间隔不能小于 0.15 秒')
+  const sleepRaw = String(timeSleep ?? '').trim()
+  let sleepNum = 0.1
+  if (sleepRaw) {
+    const parsed = Number(sleepRaw)
+    if (Number.isFinite(parsed)) {
+      if (mode === 'standard' && parsed < 0.05) {
+        throw new Error('运行间隔不能小于 0.05 秒')
+      }
+      // 优化模式不参与排波，历史脏值按 50ms 硬下限归一化
+      sleepNum = mode === 'standard' ? parsed : Math.max(parsed, 0.05)
+    } else if (mode === 'standard') {
+      throw new Error('运行间隔不能小于 0.05 秒')
+    } else {
+      sleepNum = 0.1
+    }
+  } else if (mode === 'standard') {
+    throw new Error('标准模式必须填写运行间隔')
   }
 
   const runDate = parseDateTime(runTime)
-  return { runCount: countNum, timeSleep: sleepNum, runDate }
+  return { runCount: countNum, timeSleep: sleepNum, waveMode: mode, runDate }
 }
 
 /** 优惠券面额切换 */
 function onExchangeChange(e) {
   exchangeIndex.value = e.detail.value
   form.exchangeId = exchangeOptions[exchangeIndex.value].value
+  syncProfileFromForm()
+}
+
+/** 波次模式切换 */
+function onWaveModeChange(e) {
+  const idx = Number(e.detail.value)
+  const option = waveModeOptions[idx]
+  if (!option) return
+  waveModeIndex.value = idx
+  form.waveMode = normalizeWaveMode(option.value)
   syncProfileFromForm()
 }
 
@@ -788,6 +879,7 @@ async function fetchAndShowStats() {
   if (!statsVisible.value) return
 
   statsOnline.value = data.online
+  statsVisits.value = data.visits_today || data.peak_today || 0
   statsType9.value = data.by_type['9'] || 0
   statsType10.value = data.by_type['10'] || 0
   statsType11.value = data.by_type['11'] || 0
@@ -873,13 +965,16 @@ onLoad(async (options) => {
     return
   }
 
-  // 清除上次退出时残留的运行标记（定时器不会跨启动恢复）
+  // 清除上次退出时残留的运行标记（定时器不会跨启动恢复）；补齐旧版配置默认值
   profiles.value.forEach((profile) => {
     profile.state = profile.state || {}
     profile.state.running = false
     profile.state.dailyTaskRunning = false
     profile.state.stopRequested = false
     profile.state.timerId = null
+    profile.config = profile.config || {}
+    profile.config.waveMode = normalizeWaveMode(profile.config.waveMode)
+    if (!profile.config.timeSleep) profile.config.timeSleep = '0.1'
   })
 
   // 同步当前 Profile 到表单
@@ -977,7 +1072,8 @@ function migrateLegacyData() {
       exchangeId: config.exchangeId || '10',
       runTime: config.runTime || getNextRunTime(),
       runCount: config.runCount || '10',
-      timeSleep: config.timeSleep || '0.2'
+      timeSleep: config.timeSleep || '0.1',
+      waveMode: normalizeWaveMode(config.waveMode)
     },
     state: {
       running: false,
@@ -1339,6 +1435,19 @@ watch(form, () => { syncProfileFromForm() }, { deep: true })
 .input:focus {
   border-color: #1a73e8;
   border-width: 2rpx;
+}
+
+.input-disabled {
+  background: #f1f3f4;
+  color: #9aa0a6;
+}
+
+.wave-mode-hint {
+  display: block;
+  margin-top: 10rpx;
+  font-size: 21rpx;
+  line-height: 1.45;
+  color: #5f6368;
 }
 
 .input-value {

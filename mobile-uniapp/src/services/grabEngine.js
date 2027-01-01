@@ -11,6 +11,7 @@ import {
   calibrateMain,
   classifyBusinessResponse,
   classifyHttpStatus,
+  effectiveIntervalMs,
   monotonicNow,
   normalizeSafeConfig,
   normalizeTimeSyncPolicy,
@@ -100,7 +101,7 @@ export function runGrabEngine(options = {}) {
   const timeSyncPolicy = normalizeTimeSyncPolicy(options.timeSync || {})
   const intervalMs = Number.isFinite(Number(options.intervalMs))
     ? Number(options.intervalMs)
-    : Math.max(0, Number(options.timeSleep) || 0.2) * 1000
+    : Math.max(0, Number(options.timeSleep) || 0.1) * 1000
   const safe = normalizeSafeConfig({
     waveMode: options.waveMode === WaveMode.Standard ? WaveMode.Standard : WaveMode.Optimized,
     runCount: options.runCount,
@@ -474,7 +475,11 @@ export function runGrabEngine(options = {}) {
         businessCode: business.code,
         businessMsg: business.msg,
         rawResponse: JSON.stringify(parsed),
-        rttMs
+        rttMs,
+        waveMode: safe.waveMode,
+        runCount: safe.runCount,
+        intervalMs: effectiveIntervalMs(safe.waveMode, safe.intervalMs),
+        advanceMs: safe.advanceMs
       })
       return
     }
@@ -700,8 +705,9 @@ export function runGrabEngine(options = {}) {
     const targetForPlan = targetServerMs
     const launches = buildLaunchPlan(safe, clock.minRttMs, targetForPlan)
     log(
-      `开始按波次排班：目标=${formatHmsMs(targetUnixNow)} 模式=${safe.waveMode === WaveMode.Standard ? '标准' : '波次优化'} ` +
-      `次数=${launches.length} 最小间隔=${safe.minIntervalMs}ms 并发上限=${safe.maxInFlight} ` +
+      `开始按波次排班：目标=${formatHmsMs(targetUnixNow)} 模式=${safe.waveMode === WaveMode.Standard ? '标准' : '优化'} ` +
+      `次数=${launches.length} 间隔=${effectiveIntervalMs(safe.waveMode, safe.intervalMs)}ms ` +
+      `硬下限=${safe.minIntervalMs}ms 并发上限=${safe.maxInFlight} ` +
       `当前服务器时间=${formatHmsMs(targetServerNow)}`,
       'info'
     )

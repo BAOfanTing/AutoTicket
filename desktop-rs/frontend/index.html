@@ -74,12 +74,21 @@
 
         <div class="form-item">
           <label class="form-label" for="runCountInput">运行次数</label>
-          <input id="runCountInput" class="form-control" type="text" placeholder="1~20 次" value="10" />
+          <input id="runCountInput" class="form-control" type="text" placeholder="1~50 次" value="10" />
         </div>
 
         <div class="form-item">
-          <label class="form-label" for="timeSleepInput">运行间隔</label>
-          <input id="timeSleepInput" class="form-control" type="text" placeholder=">= 0.15 秒" value="0.2" />
+          <label class="form-label" for="timeSleepInput">运行间隔(秒)</label>
+          <input id="timeSleepInput" class="form-control" type="text" placeholder=">= 0.05 秒" value="0.1" disabled />
+        </div>
+
+        <div class="form-item form-item-wave">
+          <span class="form-label">波次模式</span>
+          <div id="waveModeBar" class="wave-mode-bar" role="group" aria-label="波次模式">
+            <button class="seg-btn wave-mode-btn" type="button" data-wave-mode="standard" aria-pressed="false">标准</button>
+            <button class="seg-btn wave-mode-btn active" type="button" data-wave-mode="optimized" aria-pressed="true">优化</button>
+          </div>
+          <span id="waveModeHint" class="wave-mode-hint">优化模式自动排班：前 10 枪约 100ms 间隔，50ms 起发/下限；运行间隔不参与排班</span>
         </div>
       </div>
     </section>

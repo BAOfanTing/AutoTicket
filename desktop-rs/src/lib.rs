@@ -34,6 +34,7 @@ use crate::constants::{
     get_config_path, set_app_data_dir, CURRENT_VERSION, DEFAULT_UPDATE_URL, MAX_PROFILES,
 };
 use crate::crypto::{build_signed_payload, decrypt_data2, NO_SIGN_KEYS};
+use crate::engine::{WaveMode, MAX_RUN_COUNT};
 use crate::stats::{build_stats_client, report_offline};
 #[cfg(desktop)]
 use crate::updater::{
@@ -192,7 +193,12 @@ async fn update_active_config(
     run_time: String,
     run_count: String,
     time_sleep: String,
+    wave_mode: Option<String>,
 ) -> Result<FrontendState, String> {
+    let parsed_wave_mode = match wave_mode.as_deref() {
+        Some(value) if !value.trim().is_empty() => Some(WaveMode::parse(value)?),
+        _ => None,
+    };
     {
         let mut cfg = state.config.write().await;
         let idx = cfg.active_profile_index;
@@ -201,6 +207,9 @@ async fn update_active_config(
             p.config.run_time = run_time;
             p.config.run_count = run_count;
             p.config.time_sleep = time_sleep;
+            if let Some(mode) = parsed_wave_mode {
+                p.config.wave_mode = mode.as_str().to_string();
+            }
         }
     }
     state.save().await?;
@@ -517,7 +526,9 @@ async fn start_exchange(
     run_time: String,
     run_count: String,
     time_sleep: String,
+    wave_mode: String,
 ) -> Result<FrontendState, String> {
+    let wave_mode = WaveMode::parse(&wave_mode)?;
     let (pid, owner, login_name, user_id, ses_id) = {
         let mut cfg = state.config.write().await;
         let idx = cfg.active_profile_index;
@@ -531,6 +542,7 @@ async fn start_exchange(
         p.config.run_time = run_time.clone();
         p.config.run_count = run_count.clone();
         p.config.time_sleep = time_sleep.clone();
+        p.config.wave_mode = wave_mode.as_str().to_string();
 
         let ln = p.auth.login_name.trim().to_string();
         let uid = if p.auth.user_id.trim().is_empty() {
@@ -552,7 +564,7 @@ async fn start_exchange(
         || exchange_id.trim().is_empty()
         || run_time.trim().is_empty()
         || run_count.trim().is_empty()
-        || time_sleep.trim().is_empty()
+        || (wave_mode == WaveMode::Standard && time_sleep.trim().is_empty())
     {
         return Err("所有字段都必须填写！".to_string());
     }
@@ -561,16 +573,35 @@ async fn start_exchange(
         .trim()
         .parse::<usize>()
         .map_err(|_| "RUN_COUNT 和 timeSleep 必须是数字，RUN_TIME 格式必须正确！".to_string())?;
-    if count_val == 0 || count_val > 20 {
-        return Err("运行次数必须是 1~20 之间的正整数".to_string());
+    if count_val == 0 || count_val > MAX_RUN_COUNT {
+        return Err(format!("运行次数必须是 1~{} 之间的正整数", MAX_RUN_COUNT));
     }
-    let sleep_val = time_sleep
-        .trim()
-        .parse::<f64>()
-        .map_err(|_| "RUN_COUNT 和 timeSleep 必须是数字，RUN_TIME 格式必须正确！".to_string())?;
-    if !sleep_val.is_finite() || sleep_val < 0.15 {
-        return Err("运行间隔不能小于 0.15 秒".to_string());
-    }
+    let sleep_text = time_sleep.trim();
+    let sleep_val = if sleep_text.is_empty() {
+        if wave_mode == WaveMode::Standard {
+            return Err("所有字段都必须填写！".to_string());
+        }
+        0.1
+    } else {
+        match sleep_text.parse::<f64>() {
+            Ok(value) if value.is_finite() => {
+                if wave_mode == WaveMode::Optimized {
+                    // 优化模式下运行间隔不参与排波，历史脏值按 50ms 硬下限归一化，不阻断启动
+                    value.max(0.05)
+                } else if value < 0.05 {
+                    return Err("运行间隔不能小于 0.05 秒".to_string());
+                } else {
+                    value
+                }
+            }
+            _ if wave_mode == WaveMode::Optimized => 0.1,
+            _ => {
+                return Err(
+                    "RUN_COUNT 和 timeSleep 必须是数字，RUN_TIME 格式必须正确！".to_string(),
+                )
+            }
+        }
+    };
     let parsed_time = NaiveDateTime::parse_from_str(run_time.trim(), "%Y-%m-%d %H:%M:%S")
         .map_err(|_| "RUN_COUNT 和 timeSleep 必须是数字，RUN_TIME 格式必须正确！".to_string())?;
 
@@ -601,6 +632,7 @@ async fn start_exchange(
         ses_id,
         exchange_id,
         parsed_time,
+        wave_mode,
         count_val,
         sleep_val,
         stop_flag.clone(),

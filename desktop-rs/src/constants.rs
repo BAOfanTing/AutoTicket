@@ -29,6 +29,18 @@ pub const CURRENT_VERSION: &str = match option_env!("AUTOTICKET_APP_VERSION") {
     None => DEFAULT_VERSION,
 };
 
+/// Explicit opt-in for accepting invalid TLS certificates (`AUTOTICKET_INSECURE_TLS=1/true/yes`).
+/// TLS certificate verification stays enabled by default.
+pub fn insecure_tls_opt_in() -> bool {
+    match std::env::var("AUTOTICKET_INSECURE_TLS") {
+        Ok(value) => {
+            let value = value.trim();
+            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+        }
+        Err(_) => false,
+    }
+}
+
 pub const GITHUB_REPO: &str = "BAOfanTing/AutoTicket";
 pub const DEFAULT_UPDATE_URL: &str =
     "https://github.com/BAOfanTing/AutoTicket/releases/latest/download/latest.json";

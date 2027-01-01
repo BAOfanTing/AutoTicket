@@ -1,7 +1,9 @@
 // 抢券核心纯逻辑（与 desktop-rs/src/engine.rs 行为对齐，可在 Node 中独立测试）
 
-export const MAX_RUN_COUNT = 20
-export const DEFAULT_MIN_INTERVAL_MS = 150
+export const MAX_RUN_COUNT = 50
+export const DEFAULT_MIN_INTERVAL_MS = 50
+export const DEFAULT_INTERVAL_MS = 100
+export const OPTIMIZED_DENSE_GAP_MS = 100
 export const DEFAULT_HTTP_TIMEOUT_MS = 8000
 export const DEFAULT_INFLIGHT_GRACE_MS = 1500
 export const DEFAULT_MAX_IN_FLIGHT = 12
@@ -159,8 +161,8 @@ export function classifyHttpStatus(statusCode) {
 
 export function optimizedWaveOffsets(count) {
   const START_OFFSET_MS = -50
-  const DENSE_GAP_MS = 150
-  const DENSE_SHOTS = 5
+  const DENSE_GAP_MS = OPTIMIZED_DENSE_GAP_MS
+  const DENSE_SHOTS = 10
   const TRANSITION_GAPS_MS = [250, 350]
   const TAIL_GAP_MS = 500
   const total = Math.max(0, Math.trunc(Number(count) || 0))
@@ -178,6 +180,13 @@ export function optimizedWaveOffsets(count) {
     offsets.push(offsets[offsets.length - 1] + TAIL_GAP_MS)
   }
   return offsets
+}
+
+export function effectiveIntervalMs(waveMode, intervalMs) {
+  if (waveMode === WaveMode.Standard) {
+    return Math.max(Number(intervalMs) || 0, DEFAULT_MIN_INTERVAL_MS)
+  }
+  return OPTIMIZED_DENSE_GAP_MS
 }
 
 export function enforceMinInterval(offsets, minIntervalMs) {
@@ -198,7 +207,11 @@ export function buildLaunchPlan(config, minRttMs, targetServerMs, requestIdFacto
   const offsets = safe.waveMode === WaveMode.Standard
     ? Array.from({ length: safe.runCount }, (_, index) => index * safe.intervalMs)
     : optimizedWaveOffsets(safe.runCount)
-  enforceMinInterval(offsets, safe.minIntervalMs)
+  // Optimized mode never stretches the wave by the user interval; only the hard 50ms floor applies.
+  const minGapMs = safe.waveMode === WaveMode.Standard
+    ? safe.minIntervalMs
+    : DEFAULT_MIN_INTERVAL_MS
+  enforceMinInterval(offsets, minGapMs)
   const compensationMs = -Math.round(Math.max(0, Number(minRttMs) || 0) / 2) - safe.advanceMs
 
   return offsets.map((offset, index) => {

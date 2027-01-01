@@ -74,12 +74,19 @@ jobs:
           }
           if ($ref -like "refs/tags/*" -and $refName) {
             $downloadUrl = "https://github.com/$repo/releases/download/$refName/AutoTicket-rs.exe"
+            $androidUrl = "https://github.com/$repo/releases/download/$refName/AutoTicket-$env:APP_VERSION-android.apk"
+            $releaseUrl = "https://github.com/$repo/releases/tag/$refName"
           } else {
             $downloadUrl = "https://github.com/$repo/releases/latest/download/AutoTicket-rs.exe"
+            $androidUrl = "https://github.com/$repo/releases/latest/download/AutoTicket-$env:APP_VERSION-android.apk"
+            $releaseUrl = "https://github.com/$repo/releases/latest"
           }
           $manifest = [ordered]@{
             version = $env:APP_VERSION
             download_url = $downloadUrl
+            android_version = $env:APP_VERSION
+            android_download_url = $androidUrl
+            release_url = $releaseUrl
             sha256 = $hash
             size = (Get-Item $exe).Length
             notes = $notes

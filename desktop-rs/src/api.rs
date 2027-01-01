@@ -5,9 +5,9 @@ use serde_json::Value;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::constants::{
-    APP_VER_NO, BASE_URL, CHANNEL, DAILY_APP_VER_NO, EP_CAPTCHA, EP_COMMENT, EP_DAILY_LOGIN,
-    EP_EXCHANGE, EP_LOGIN, EP_QR_TOKEN, EP_QR_VISIT, EP_QUERY, EP_SIGNIN, EP_SMS_LOGIN,
-    EP_SMS_SEND, EP_SUBWAY_TICKETS, QR_CODE_ENGINE_URL,
+    insecure_tls_opt_in, APP_VER_NO, BASE_URL, CHANNEL, DAILY_APP_VER_NO, EP_CAPTCHA, EP_COMMENT,
+    EP_DAILY_LOGIN, EP_EXCHANGE, EP_LOGIN, EP_QR_TOKEN, EP_QR_VISIT, EP_QUERY, EP_SIGNIN,
+    EP_SMS_LOGIN, EP_SMS_SEND, EP_SUBWAY_TICKETS, QR_CODE_ENGINE_URL,
 };
 use crate::crypto::{build_signed_payload, decrypt_data2, md5_hex, rand_hex, NO_SIGN_KEYS};
 
@@ -30,13 +30,16 @@ pub fn now_ms() -> i64 {
 }
 
 pub fn build_hzgh_client() -> Result<Client, String> {
-    Client::builder()
-        .danger_accept_invalid_certs(true)
+    let mut builder = Client::builder()
         .http1_only()
         .gzip(true)
         .deflate(true)
         .timeout(Duration::from_secs(15))
-        .connect_timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(8));
+    if insecure_tls_opt_in() {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    builder
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
 }

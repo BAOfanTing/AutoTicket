@@ -131,16 +131,26 @@ export async function reportOffline(accountKey = '') {
  * 同一张票的网络重试复用同一个 requestId（只算 1 张），
  * 真实抢到多张票时 requestId 各不相同（正确计多张）。
  */
-export async function reportGrab(exchangeId, accountKey = '', requestId = '') {
+export async function reportGrab(exchangeId, accountKey = '', requestId = '', strategy = {}) {
   _ensureReady()
   if (!_apiBase) return
   const id = String(requestId || '').trim() ||
     `g-${Date.now()}-${Math.random().toString(36).slice(2, 18)}`
-  _request('POST', PATH_GRAB, {
+  const payload = {
     client_id: getScopedClientId(accountKey),
     exchange_id: String(exchangeId),
     request_id: id
-  })
+  }
+  // 仅透传策略字段（可选，老服务端忽略）；不携带任何账号身份信息
+  const strategyFields = ['wave_mode', 'run_count', 'interval_ms', 'advance_ms', 'shot_index', 'rtt_ms']
+  if (strategy && typeof strategy === 'object') {
+    for (const field of strategyFields) {
+      const value = strategy[field]
+      if (value === undefined || value === null || value === '') continue
+      payload[field] = value
+    }
+  }
+  _request('POST', PATH_GRAB, payload)
   return id
 }
 
@@ -153,6 +163,9 @@ export async function fetchStats() {
   return {
     online: parseInt(data.online) || 0,
     total: parseInt(data.total) || 0,
+    // 新服务端返回 visits_today；老服务端只有 peak_today，双向兜底兼容
+    visits_today: parseInt(data.visits_today ?? data.peak_today) || 0,
+    peak_today: parseInt(data.peak_today ?? data.visits_today) || 0,
     by_type: {
       '9': parseInt(byType['9']) || 0,
       '10': parseInt(byType['10']) || 0,

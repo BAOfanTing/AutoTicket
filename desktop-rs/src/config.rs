@@ -73,6 +73,8 @@ pub struct ProfileConfig {
     pub run_count: String,
     #[serde(default = "default_time_sleep")]
     pub time_sleep: String,
+    #[serde(default = "default_wave_mode")]
+    pub wave_mode: String,
 }
 
 fn default_exchange_id() -> String {
@@ -84,7 +86,11 @@ fn default_run_count() -> String {
 }
 
 fn default_time_sleep() -> String {
-    "0.2".to_string()
+    "0.1".to_string()
+}
+
+fn default_wave_mode() -> String {
+    "optimized".to_string()
 }
 
 impl Default for ProfileConfig {
@@ -94,6 +100,7 @@ impl Default for ProfileConfig {
             run_time: get_next_run_time(),
             run_count: default_run_count(),
             time_sleep: default_time_sleep(),
+            wave_mode: default_wave_mode(),
         }
     }
 }
@@ -346,8 +353,9 @@ pub fn load_config_from(path: &Path) -> (AppConfig, Option<String>) {
                             time_sleep: obj
                                 .get("time_sleep")
                                 .and_then(Value::as_str)
-                                .unwrap_or("0.2")
+                                .unwrap_or("0.1")
                                 .to_string(),
+                            wave_mode: default_wave_mode(),
                         },
                         state: ProfileState {
                             running: false,
@@ -446,12 +454,27 @@ pub fn load_config_from(path: &Path) -> (AppConfig, Option<String>) {
         cfg.profiles.push(Profile::new_slot(1));
     }
     if cfg.profiles.len() > MAX_PROFILES {
-        // Keep up to MAX_PROFILES slots active in UI without dropping existing config unless needed
-        // Actually Python keeps existing profiles array but only renders 3 slots; keep compatible!
+        let total = cfg.profiles.len();
+        let dropped = total - MAX_PROFILES;
+        cfg.profiles.truncate(MAX_PROFILES);
+        if cfg.active_profile_index >= cfg.profiles.len() {
+            cfg.active_profile_index = 0;
+        }
+        let msg = format!(
+            "配置文件包含 {total} 个账号，超过上限 {MAX_PROFILES}，已保留前 {MAX_PROFILES} 个并忽略其余 {dropped} 个账号"
+        );
+        warning = Some(match warning {
+            Some(prev) => format!("{prev}；{msg}"),
+            None => msg,
+        });
     }
 
     for p in &mut cfg.profiles {
         p.state.running = false;
+        p.config.wave_mode = match p.config.wave_mode.trim().to_ascii_lowercase().as_str() {
+            "standard" => "standard".to_string(),
+            _ => "optimized".to_string(),
+        };
         // Refresh stale past run_time on startup if needed? Python keeps saved run_time in config
         // and uses get_next_run_time() in init_ui (Wait: Python sets self.run_time_edit to get_next_run_time()!).
         // Let's preserve Python's behavior: keep a helper `get_next_run_time` for UI default.
@@ -559,6 +582,25 @@ mod tests {
     }
 
     #[test]
+    fn test_over_limit_profiles_are_truncated_with_warning() {
+        let dir = temp_dir("over_limit");
+        let cfg_path = dir.join("config.json");
+
+        let mut cfg = AppConfig::default();
+        cfg.profiles = (1..=4).map(Profile::new_slot).collect();
+        cfg.active_profile_index = 3;
+        save_config_to(&cfg_path, &cfg).unwrap();
+
+        let (loaded, warning) = load_config_from(&cfg_path);
+        assert_eq!(loaded.profiles.len(), MAX_PROFILES);
+        assert!(loaded.active_profile_index < loaded.profiles.len());
+        let msg = warning.expect("expected over-limit warning");
+        assert!(msg.contains("超过上限"), "unexpected warning: {msg}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_corrupt_and_legacy_config_handling() {
         let dir = temp_dir("corrupt_legacy");
         let cfg_path = dir.join("config.json");
@@ -585,7 +627,71 @@ mod tests {
         assert_eq!(cfg2.profiles[0].auth.user_id, "u_legacy");
         assert_eq!(cfg2.profiles[0].auth.remain_integral, 36);
         assert_eq!(cfg2.profiles[0].config.exchange_id, "11");
+        assert_eq!(cfg2.profiles[0].config.wave_mode, "optimized");
         assert_eq!(cfg2.update_source, "server");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wave_mode_defaults_and_normalization_for_legacy_config() {
+        let dir = temp_dir("wave_mode");
+        let cfg_path = dir.join("config.json");
+
+        let legacy_profiles = serde_json::json!({
+            "profiles": [{
+                "id": "p1",
+                "name": "账号1",
+                "auth": {},
+                "config": {
+                    "exchange_id": "10",
+                    "run_time": "2027-01-01 07:00:00",
+                    "run_count": "10",
+                    "time_sleep": "0.2"
+                }
+            }],
+            "active_profile_index": 0
+        });
+        fs::write(&cfg_path, legacy_profiles.to_string()).unwrap();
+        let (cfg, warning) = load_config_from(&cfg_path);
+        assert!(warning.is_none());
+        assert_eq!(cfg.profiles[0].config.wave_mode, "optimized");
+        assert_eq!(cfg.profiles[0].config.time_sleep, "0.2");
+
+        let invalid_profiles = serde_json::json!({
+            "profiles": [{
+                "id": "p1",
+                "name": "账号1",
+                "auth": {},
+                "config": {
+                    "exchange_id": "10",
+                    "run_time": "2027-01-01 07:00:00",
+                    "run_count": "10",
+                    "time_sleep": "0.1",
+                    "wave_mode": "invalid-mode"
+                }
+            }, {
+                "id": "p2",
+                "name": "账号2",
+                "auth": {},
+                "config": {
+                    "exchange_id": "10",
+                    "run_time": "2027-01-01 07:00:00",
+                    "run_count": "10",
+                    "time_sleep": "0.1",
+                    "wave_mode": "STANDARD"
+                }
+            }],
+            "active_profile_index": 0
+        });
+        fs::write(&cfg_path, invalid_profiles.to_string()).unwrap();
+        let (normalized, _) = load_config_from(&cfg_path);
+        assert_eq!(normalized.profiles[0].config.wave_mode, "optimized");
+        assert_eq!(normalized.profiles[1].config.wave_mode, "standard");
+
+        let default_profile = ProfileConfig::default();
+        assert_eq!(default_profile.time_sleep, "0.1");
+        assert_eq!(default_profile.wave_mode, "optimized");
 
         let _ = fs::remove_dir_all(&dir);
     }

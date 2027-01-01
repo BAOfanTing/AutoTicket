@@ -569,8 +569,8 @@ async fn run_count_and_minimum_interval_guards_are_enforced() {
     let engine = engine_for(&server, config.clone());
     let safe = config.safe();
     assert_eq!(safe.run_count, 5);
-    assert_eq!(safe.interval_ms, 150);
-    assert_eq!(safe.min_interval_ms, 150);
+    assert_eq!(safe.interval_ms, 50);
+    assert_eq!(safe.min_interval_ms, 50);
 
     let mut upper_guard = EngineConfig::default();
     upper_guard.run_count = 999;
@@ -578,10 +578,13 @@ async fn run_count_and_minimum_interval_guards_are_enforced() {
     upper_guard.min_interval_ms = 0;
     let upper_safe = upper_guard.safe();
     assert_eq!(upper_safe.run_count, MAX_RUN_COUNT);
+    assert_eq!(upper_safe.run_count, 50);
+    assert_eq!(upper_safe.interval_ms, 50);
+    assert_eq!(upper_safe.min_interval_ms, 50);
     let upper_plan = build_launch_plan(&upper_safe, 0.0, 0);
     assert_eq!(upper_plan.len(), MAX_RUN_COUNT);
     for pair in upper_plan.windows(2) {
-        assert!(pair[1].offset_ms - pair[0].offset_ms >= 150);
+        assert!(pair[1].offset_ms - pair[0].offset_ms >= 50);
     }
 
     let clock = ClockCalibration::local_fallback();
@@ -598,7 +601,7 @@ async fn run_count_and_minimum_interval_guards_are_enforced() {
         let gap = pair[1]
             .received_at
             .saturating_duration_since(pair[0].received_at);
-        assert!(gap >= Duration::from_millis(130), "gap was {gap:?}");
+        assert!(gap >= Duration::from_millis(30), "gap was {gap:?}");
     }
 }
 
@@ -607,7 +610,10 @@ fn optimized_wave_is_non_decreasing_for_10_and_20_shots() {
     for count in [10_usize, 20] {
         let offsets = optimized_wave_offsets(count);
         assert_eq!(offsets.len(), count);
-        assert_eq!(&offsets[..5], &[-50, 100, 250, 400, 550]);
+        assert_eq!(
+            &offsets[..10],
+            &[-50, 50, 150, 250, 350, 450, 550, 650, 750, 850]
+        );
         let gaps: Vec<i64> = offsets.windows(2).map(|pair| pair[1] - pair[0]).collect();
         for pair in gaps.windows(2) {
             assert!(
@@ -615,13 +621,13 @@ fn optimized_wave_is_non_decreasing_for_10_and_20_shots() {
                 "count={count} gaps must be non-decreasing: {gaps:?}"
             );
         }
-        assert!(gaps.iter().all(|gap| *gap >= 150));
-        assert!(
-            offsets
-                .iter()
-                .any(|offset| (2_500..=3_000).contains(offset)),
-            "count={count} offsets={offsets:?}"
-        );
+        assert!(gaps.iter().all(|gap| *gap >= 100));
+        if count == 20 {
+            assert_eq!(
+                &offsets[10..],
+                &[1_100, 1_450, 1_950, 2_450, 2_950, 3_450, 3_950, 4_450, 4_950, 5_450]
+            );
+        }
 
         let mut config = direct_schedule_config(count);
         config.wave_mode = WaveMode::Optimized;
@@ -636,11 +642,56 @@ fn optimized_wave_is_non_decreasing_for_10_and_20_shots() {
                 "count={count} launch plan gaps must be non-decreasing: {plan_gaps:?}"
             );
         }
+        // Optimized wave ignores the user interval (200ms here): first 10 shots are 100ms apart.
+        assert!(plan_gaps[..9].iter().all(|gap| *gap == 100));
     }
     assert_eq!(
         optimized_wave_offsets(10),
-        vec![-50, 100, 250, 400, 550, 800, 1_150, 1_650, 2_150, 2_650]
+        vec![-50, 50, 150, 250, 350, 450, 550, 650, 750, 850]
     );
+}
+
+#[test]
+fn wave_mode_controls_interval_with_50ms_hard_floor() {
+    let mut standard = EngineConfig::default();
+    standard.wave_mode = WaveMode::Standard;
+    standard.run_count = 3;
+    standard.interval_ms = 10;
+    standard.min_interval_ms = 1;
+    let plan = build_launch_plan(&standard.safe(), 0.0, 0);
+    assert_eq!(
+        plan.iter().map(|shot| shot.offset_ms).collect::<Vec<_>>(),
+        vec![0, 50, 100]
+    );
+
+    standard.interval_ms = 200;
+    standard.min_interval_ms = 200;
+    let plan = build_launch_plan(&standard.safe(), 0.0, 0);
+    assert_eq!(
+        plan.iter().map(|shot| shot.offset_ms).collect::<Vec<_>>(),
+        vec![0, 200, 400]
+    );
+
+    let mut optimized = EngineConfig::default();
+    optimized.wave_mode = WaveMode::Optimized;
+    optimized.run_count = 4;
+    optimized.interval_ms = 900;
+    optimized.min_interval_ms = 900;
+    let safe = optimized.safe();
+    assert_eq!(safe.report_interval_ms(), 100);
+    let plan = build_launch_plan(&safe, 0.0, 0);
+    assert_eq!(
+        plan.iter().map(|shot| shot.offset_ms).collect::<Vec<_>>(),
+        vec![-50, 50, 150, 250]
+    );
+}
+
+#[test]
+fn wave_mode_parse_accepts_only_standard_or_optimized() {
+    assert_eq!(WaveMode::parse("standard").unwrap(), WaveMode::Standard);
+    assert_eq!(WaveMode::parse(" Optimized ").unwrap(), WaveMode::Optimized);
+    assert!(WaveMode::parse("fast").is_err());
+    assert!(WaveMode::parse("").is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -817,6 +868,79 @@ async fn concurrent_successes_emit_distinct_success_events_and_request_ids() {
         summary.breaker_reason,
         Some(TerminalReason::SuccessTargetReached)
     );
+    for success in &successes {
+        assert_eq!(success.wave_mode, WaveMode::Standard);
+        assert_eq!(success.run_count, 2);
+        assert_eq!(success.interval_ms, 200);
+        assert_eq!(success.advance_ms, 0);
+        assert!(success.rtt_ms.is_some());
+        assert!(success.shot_index >= 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn optimized_success_reports_strategy_fields_without_identity() {
+    let server = start_mock(|index, _| async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if index == 1 {
+            MockReply::business("兑换成功", "0")
+        } else {
+            MockReply::business("系统繁忙", "1")
+        }
+    })
+    .await;
+    let mut config = EngineConfig::default();
+    config.wave_mode = WaveMode::Optimized;
+    config.run_count = 3;
+    config.interval_ms = 900;
+    config.min_interval_ms = 900;
+    config.target_successes = 1;
+    let engine = engine_for(&server, config);
+    let clock = ClockCalibration::local_fallback();
+    let target_instant = Instant::now() + Duration::from_millis(120);
+    let target_server_ms = clock.server_ms_at(target_instant);
+    let prepared = engine.prepare_shots(3).unwrap();
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+
+    let summary = engine
+        .execute_prepared_schedule(
+            &clock,
+            target_instant,
+            target_server_ms,
+            &prepared,
+            Some(&sender),
+        )
+        .await;
+    let events = collect_events(&mut receiver);
+    let success = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::Success(success) => Some(success),
+            _ => None,
+        })
+        .expect("expected success event");
+
+    assert_eq!(summary.success_count, 1);
+    assert_eq!(success.wave_mode, WaveMode::Optimized);
+    assert_eq!(success.run_count, 3);
+    assert_eq!(success.interval_ms, 100);
+    assert_eq!(success.shot_index, 1);
+    assert!(success.rtt_ms.is_some());
+    let serialized = serde_json::to_value(success).unwrap();
+    for field in [
+        "wave_mode",
+        "run_count",
+        "interval_ms",
+        "advance_ms",
+        "shot_index",
+        "rtt_ms",
+    ] {
+        assert!(serialized.get(field).is_some(), "missing field {field}");
+    }
+    let raw = serialized.to_string();
+    for forbidden in ["13800138000", "user_001", "ses_xyz", "login_name", "user_id", "ses_id"] {
+        assert!(!raw.contains(forbidden), "unexpected identity data {forbidden}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

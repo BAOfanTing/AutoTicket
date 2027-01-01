@@ -42,7 +42,7 @@ node workflow_sigin.js
 ```bash
 node AutoTicket.js
 ```
-**功能**: 持续请求直到出现"手慢了"响应，固定100ms延迟
+**功能**: 持续请求直到出现"手慢了"响应；默认 100ms 间隔，可在 `workflow_config.js` 的 `request.requestIntervalMs` 配置，硬性下限 50ms
 
 ## 📁 文件说明
 

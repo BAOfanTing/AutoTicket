@@ -88,16 +88,17 @@ echo '{"data2":"加密数据"}' | node --security-revert=CVE-2023-46809 decrypt.
 
 **核心功能**:
 - **持续请求**: 无限循环请求直到检测到"手慢了"响应
-- **固定延迟**: 每次请求间隔固定100ms
+- **请求间隔**: 默认 100ms，可通过 `workflow_config.js` 的 `request.requestIntervalMs` 配置，硬性下限 50ms
 - **错误忽略**: 忽略所有HTTP错误和网络错误，继续重试
 - **性能监控**: 记录每次请求的耗时和统计信息
 - **钉钉通知**: 检测到"手慢了"时推送通知
 
 **请求策略**:
-- 固定延迟: 100ms
+- 请求间隔: 默认 100ms（`request.requestIntervalMs`），硬性下限 50ms（`request.minRequestIntervalMs` 不可低于 50）
 - 忽略所有错误: 404、502、网络超时等
 - 持续请求: 直到出现"手慢了"响应才停止
 - 自动停止: 成功抢到或检测到"手慢了"时停止
+- CLI 仅本地脚本，无桌面/移动端的波次模式、界面与统计上报能力
 
 ## 快速开始指南
 
@@ -199,10 +200,14 @@ node AutoTicket.js
 3. 测试加密解密流程
 
 ### 自定义请求策略
-修改 `AutoTicket.js` 中的请求逻辑:
+在 `workflow_config.js` 中调整持续请求间隔（硬性下限 50ms，不会低于 50ms）:
 ```javascript
-// 自定义请求延迟
-const customDelay = 100; // 当前固定100ms
+request: {
+    timeout: 5000,
+    retryDelay: 1000,
+    requestIntervalMs: 100,       // 默认 100ms
+    minRequestIntervalMs: 50      // 硬性下限 50ms
+}
 ```
 
 ### 添加新的通知方式
