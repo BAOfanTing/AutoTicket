@@ -251,7 +251,7 @@ import { ref, reactive, computed, watch, nextTick } from 'vue'
 import { onLoad, onUnload } from '@dcloudio/uni-app'
 import { runDailyTaskWorkflow, isDailyTaskComplete, grabCrypto } from '../../src/services/taskService'
 import { loadAuth, loadConfig, saveProfiles, loadProfiles, saveActiveProfileIndex, loadActiveProfileIndex } from '../../src/utils/storage'
-import { formatDateTime, getNextRunTime, parseDateTime } from '../../src/utils/time'
+import { formatDateTime, getNextRunTime, normalizeRunTime, validateRunTime } from '../../src/utils/time'
 import { queryUserInfo } from '../../src/services/authService'
 import { isStatsEnabled, fetchStats, reportOnline, reportOffline, reportGrab, getClientId } from '../../src/services/statsService'
 import { runGrabEngine } from '../../src/services/grabEngine'
@@ -585,7 +585,7 @@ function syncFormFromProfile() {
   form.userId = p.auth.userId || ''
   form.sesId = p.auth.sesId || ''
   form.exchangeId = p.config.exchangeId || '10'
-  form.runTime = p.config.runTime || getNextRunTime()
+  form.runTime = normalizeRunTime(p.config.runTime)
   form.runCount = p.config.runCount || '10'
   form.timeSleep = p.config.timeSleep || '0.1'
   form.waveMode = normalizeWaveMode(p.config.waveMode)
@@ -1104,7 +1104,7 @@ function validateInputs() {
     throw new Error('标准模式必须填写运行间隔')
   }
 
-  const runDate = parseDateTime(runTime)
+  const runDate = validateRunTime(runTime)
   return { runCount: countNum, timeSleep: sleepNum, waveMode: mode, runDate }
 }
 
@@ -1243,6 +1243,7 @@ onLoad(async (options) => {
     profile.state.timerId = null
     profile.config = profile.config || {}
     profile.config.waveMode = normalizeWaveMode(profile.config.waveMode)
+    profile.config.runTime = normalizeRunTime(profile.config.runTime)
     if (!profile.config.timeSleep) profile.config.timeSleep = '0.1'
   })
 
@@ -1342,7 +1343,7 @@ function migrateLegacyData() {
     },
     config: {
       exchangeId: config.exchangeId || '10',
-      runTime: config.runTime || getNextRunTime(),
+      runTime: normalizeRunTime(config.runTime),
       runCount: config.runCount || '10',
       timeSleep: config.timeSleep || '0.1',
       waveMode: normalizeWaveMode(config.waveMode)

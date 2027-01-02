@@ -395,6 +395,9 @@ test('shot 全量采集：熔断后剩余排班记录为 cancelled_before_send�
   for (let index = 1; index < 4; index += 1) {
     const shot = record.shots[index]
     assert.deepEqual(shot.outcome, { kind: 'cancelled_before_send' })
+    // cancelled_before_send 未实际发射：计划时间保留，实际发射时间为 null
+    assert.equal(typeof shot.planned_launch_unix_ms, 'number')
+    assert.equal(shot.actual_launch_unix_ms, null)
     assert.equal(shot.circuit_breaker_tripped, false)
     assert.equal(shot.error, '排班已取消，未发送')
     assert.equal(shot.rtt_ms, null)
@@ -1062,4 +1065,44 @@ test('目标时间格式带本地时区偏移', () => {
   const iso = formatTargetServerTime(1798862400000)
   assert.match(iso, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}$/)
   assert.equal(new Date(iso).getTime(), 1798862400000)
+})
+
+test('cancelled_before_send 的 shot 不记录实际发射时间，保留计划时间与其他字段', () => {
+  const session = createRunLogSession({
+    runId: 'cancelled-shot-run-001',
+    config: { exchange_id: '10', run_count: 2, interval_ms: 100, wave_mode: 'standard' }
+  })
+  session.recordShot({
+    shotIndex: 2,
+    plannedLaunchUnixMs: 1798862400100,
+    actualLaunchUnixMs: 1798862400199,
+    estimatedServerArrivalUnixMs: null,
+    rttMs: null,
+    outcome: { kind: 'cancelled_before_send' },
+    error: '熔断后取消，未发送'
+  })
+  session.recordShot({
+    shotIndex: 1,
+    plannedLaunchUnixMs: 1798862400000,
+    actualLaunchUnixMs: 1798862400002,
+    outcome: { kind: 'success' }
+  })
+  const record = session.finish({
+    plannedShots: 2,
+    sentShots: 1,
+    cancelledShots: 1,
+    successCount: 1,
+    breakerReason: 'success_target_reached',
+    cancelledByCaller: false
+  })
+  assert.equal(record.shots.length, 2)
+  assert.equal(record.shots[0].shot_index, 1)
+  assert.equal(record.shots[0].actual_launch_unix_ms, 1798862400002)
+  const cancelled = record.shots[1]
+  assert.equal(cancelled.shot_index, 2)
+  assert.equal(cancelled.planned_launch_unix_ms, 1798862400100)
+  assert.equal(cancelled.actual_launch_unix_ms, null)
+  assert.equal(cancelled.estimated_server_arrival_unix_ms, null)
+  assert.deepEqual(cancelled.outcome, { kind: 'cancelled_before_send' })
+  assert.equal(cancelled.error, '熔断后取消，未发送')
 })

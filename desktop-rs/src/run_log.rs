@@ -95,7 +95,8 @@ pub struct RunLogSummaryData {
 pub struct RunLogShot {
     pub shot_index: usize,
     pub planned_launch_unix_ms: i64,
-    pub actual_launch_unix_ms: i64,
+    /// `None` when the shot was cancelled before send (no real launch moment).
+    pub actual_launch_unix_ms: Option<i64>,
     pub estimated_server_arrival_unix_ms: Option<i64>,
     pub rtt_ms: Option<f64>,
     pub response_date: Option<String>,
@@ -503,10 +504,21 @@ impl RunLogSession {
     }
 
     pub fn record_shot(&mut self, diagnostic: &ShotDiagnostic) {
+        // Shots cancelled before send never actually launched: keep the real
+        // planned time but record no actual launch time so launch-deviation
+        // analysis is not polluted by the cancellation moment.
+        let actual_launch_unix_ms = if matches!(
+            &diagnostic.outcome,
+            ShotOutcome::CancelledBeforeSend
+        ) {
+            None
+        } else {
+            Some(diagnostic.actual_launch_unix_ms)
+        };
         let shot = RunLogShot {
             shot_index: diagnostic.shot_index,
             planned_launch_unix_ms: diagnostic.planned_launch_unix_ms,
-            actual_launch_unix_ms: diagnostic.actual_launch_unix_ms,
+            actual_launch_unix_ms,
             estimated_server_arrival_unix_ms: diagnostic.estimated_server_arrival_unix_ms,
             rtt_ms: diagnostic.rtt_ms.filter(|value| value.is_finite()),
             response_date: diagnostic
@@ -1206,6 +1218,50 @@ mod tests {
         assert!(captured["error"].as_str().unwrap().contains("ses_id=[REDACTED]"));
         assert!(captured.get("raw_response").is_none());
         assert!(captured.get("account_id").is_none());
+    }
+
+    #[test]
+    fn test_cancelled_before_send_shot_has_null_actual_launch() {
+        let mut session = start_sample_session();
+        let mut cancelled = sample_shot(1);
+        cancelled.outcome = ShotOutcome::CancelledBeforeSend;
+        cancelled.estimated_server_arrival_unix_ms = None;
+        cancelled.rtt_ms = None;
+        cancelled.response_date = None;
+        cancelled.business_code = None;
+        cancelled.business_msg = None;
+        cancelled.error = Some("熔断后取消，未发送".to_string());
+        let mut sent = sample_shot(2);
+        sent.outcome = ShotOutcome::Success;
+        session.record_shot(&cancelled);
+        session.record_shot(&sent);
+
+        let record = session.finish(&sample_summary());
+        let value = serde_json::to_value(&record).unwrap();
+        let shots = value["shots"].as_array().unwrap();
+        let cancelled_json = &shots[0];
+        assert_eq!(cancelled_json["shot_index"], 1);
+        assert_eq!(
+            cancelled_json["planned_launch_unix_ms"],
+            cancelled.planned_launch_unix_ms
+        );
+        assert!(cancelled_json["actual_launch_unix_ms"].is_null());
+        assert_eq!(cancelled_json["outcome"]["kind"], "cancelled_before_send");
+        assert_eq!(cancelled_json["error"], "熔断后取消，未发送");
+        // Real sent shots still keep their actual launch time.
+        let sent_json = &shots[1];
+        assert_eq!(sent_json["outcome"]["kind"], "success");
+        assert_eq!(
+            sent_json["actual_launch_unix_ms"],
+            sent.actual_launch_unix_ms
+        );
+
+        // Round-trip through persisted JSON keeps the null.
+        let dir = temp_dir("cancelled_actual");
+        save_run_log_in(&dir, &record).unwrap();
+        let envelope = load_run_log_envelope_in(&dir, &record.run_id).unwrap();
+        assert!(envelope.record.shots[0].actual_launch_unix_ms.is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

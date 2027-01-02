@@ -441,11 +441,13 @@ export class RunLogSession {
     const rtt = rttRaw === null || rttRaw === undefined ? null : finiteOrNull(rttRaw)
     const outcomeRaw = d.outcome
     const outcome = outcomeRaw && typeof outcomeRaw === 'object' ? outcomeRaw : null
+    // 未发送就被取消的枪没有真实发射时刻，不能把取消时的服务器时间当作实际发射时间
+    const cancelledBeforeSend = Boolean(outcome && outcome.kind === 'cancelled_before_send')
     const trippedRaw = pickField(d, 'circuitBreakerTripped', 'circuit_breaker_tripped')
     this.record.shots.push({
       shot_index: shotIndex,
       planned_launch_unix_ms: planned,
-      actual_launch_unix_ms: actual,
+      actual_launch_unix_ms: cancelledBeforeSend ? null : actual,
       estimated_server_arrival_unix_ms: estimated,
       rtt_ms: rtt,
       response_date: nullableSanitizedText(
