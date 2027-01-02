@@ -25,6 +25,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -66,11 +68,18 @@ jobs:
           $ref = $env:GITHUB_REF
           $refName = $env:GITHUB_REF_NAME
           $repo = $env:GITHUB_REPOSITORY
+          if (-not $notes) {
+            $notesFile = "docs/release-notes/v$($env:APP_VERSION).md"
+            if (Test-Path -LiteralPath $notesFile -PathType Leaf) {
+              $notesRaw = Get-Content -LiteralPath $notesFile -Raw -Encoding UTF8
+              if ($null -ne $notesRaw) { $notes = $notesRaw.Trim() }
+            }
+          }
           if (-not $notes -and $ref -like "refs/tags/*" -and $refName) {
             $notes = (git tag -l '--format=%(contents)' $refName | Out-String).Trim()
           }
           if (-not $notes) {
-            $notes = (git log -1 --pretty=%s | Out-String).Trim()
+            $notes = (git log -1 --pretty=%B | Out-String).Trim()
           }
           if ($ref -like "refs/tags/*" -and $refName) {
             $downloadUrl = "https://github.com/$repo/releases/download/$refName/AutoTicket-rs.exe"

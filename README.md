@@ -121,7 +121,7 @@ cargo test --manifest-path desktop-rs/Cargo.toml
 
 #### 发布流程
 
-推送 `v*` 格式标签（如 `v2.0.2`）或在 GitHub Actions 中手动触发 `Release Windows EXE`，会自动注入版本号、运行 `cargo test`、构建 `dist/AutoTicket-rs.exe`、执行冒烟测试、生成 `SHA256SUMS.txt` 与 `latest.json` 并发布至 GitHub Releases；客户端支持服务器更新源 / GitHub 更新源切换，并完成应用内下载、SHA256 校验与自动替换重启。
+推送 `v*` 格式标签（如 `v2.0.2`）或在 GitHub Actions 中手动触发 `Release Windows EXE`，会自动注入版本号、运行 `cargo test`、构建 `dist/AutoTicket-rs.exe`、执行冒烟测试、生成 `SHA256SUMS.txt` 与 `latest.json` 并发布至 GitHub Releases；发版前在 `docs/release-notes/v<version>.md` 写更新说明（`latest.json` 的 `notes` 会优先使用它）；客户端支持服务器更新源 / GitHub 更新源切换，并完成应用内下载、SHA256 校验与自动替换重启。
 
 ---
 
