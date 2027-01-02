@@ -20,6 +20,25 @@ import {
   targetMonoForServerMs,
   WaveMode
 } from './grabCore.js'
+import {
+  createRunLogSession,
+  saveRunLogRecord,
+  targetServerTimeFromMs
+} from './runLog.js'
+
+// 将真实校时结果转换为运行日志 clock 遥测：缺失/非有限值用 null，
+// local_fallback 时 offset/min_rtt 不记录为假 0（与 desktop-rs/engine.rs 对齐）。
+function clockInfoFromCalibration(calibration, probeSuccessCount) {
+  const fallback = calibration.source === ClockSource.LocalFallback
+  const confidence = Number(calibration.confidenceMs)
+  return {
+    source: calibration.source || null,
+    offsetMs: fallback ? null : (Number.isFinite(Number(calibration.offsetMs)) ? Number(calibration.offsetMs) : null),
+    minRttMs: fallback ? null : (Number.isFinite(Number(calibration.minRttMs)) ? Number(calibration.minRttMs) : null),
+    confidenceMs: Number.isFinite(confidence) ? confidence : null,
+    probeSuccessCount: Number.isInteger(probeSuccessCount) ? probeSuccessCount : null
+  }
+}
 
 const DEFAULT_TIMELINE = Object.freeze({
   mainSyncStartBeforeMs: 60000,
@@ -117,6 +136,32 @@ export function runGrabEngine(options = {}) {
   })
   const spinWindowMs = Math.max(5, Number(options.spinWindowMs) || 80)
 
+  // 每次抢券任务一个独立 RunLogSession（UUID run_id），只记录本任务真实诊断。
+  const runLogOptions = (options.runLog && typeof options.runLog === 'object') ? options.runLog : {}
+  const runLogSession = options.runLog === false
+    ? null
+    : createRunLogSession({
+      runId: runLogOptions.runId,
+      appVersion: runLogOptions.appVersion,
+      platform: runLogOptions.platform,
+      config: {
+        exchange_id: credentials.exchangeId === undefined || credentials.exchangeId === null
+          ? ''
+          : String(credentials.exchangeId),
+        run_count: safe.runCount,
+        interval_ms: safe.intervalMs,
+        wave_mode: safe.waveMode
+      },
+      targetServerTime: runLogOptions.targetServerTime || targetServerTimeFromMs(targetServerMs),
+      clientId: runLogOptions.clientId || null,
+      sensitiveLiterals: [
+        credentials.loginName,
+        credentials.userId,
+        credentials.sesId,
+        ...(Array.isArray(runLogOptions.sensitiveLiterals) ? runLogOptions.sensitiveLiterals : [])
+      ]
+    })
+
   let cancelled = false
   let userCancelled = false
   let breakerReason = null
@@ -125,11 +170,72 @@ export function runGrabEngine(options = {}) {
   let cancelledShots = 0
   let graceTimer = null
   let activeShots = []
+  let clockInfo = null
+  let probeSuccessCount = null
+  let prewarmSuccess = null
+  let prewarmError = null
+  let finalized = false
+  let finalizedSummary = null
   const inFlight = new Map()
   const activeRequests = new Set()
   const cancelWaiters = new Set()
 
   const log = (message, level = 'info') => onLog(String(message), level)
+
+  const recordEvent = (level, type, message) => {
+    if (!runLogSession) return
+    try {
+      runLogSession.recordEvent(level, type, message)
+    } catch {
+      // 运行日志采集异常不影响抢券引擎
+    }
+  }
+
+  // 同时输出引擎阶段事件到运行日志与原有 UI 日志
+  const stageLog = (stage, message, level = 'info') => {
+    recordEvent(level, stage, message)
+    log(message, level)
+  }
+
+  const finalizeRunLog = (summary) => {
+    if (finalized) return finalizedSummary
+    finalized = true
+    const result = {
+      plannedShots: summary.plannedShots,
+      sentShots: summary.sentShots,
+      cancelledShots: summary.cancelledShots,
+      successCount: summary.successCount,
+      breakerReason: summary.breakerReason === undefined ? null : summary.breakerReason,
+      cancelledByCaller: Boolean(summary.cancelledByCaller),
+      clock: summary.clock !== undefined ? summary.clock : clockInfo,
+      prewarmSuccess: summary.prewarmSuccess !== undefined ? summary.prewarmSuccess : prewarmSuccess,
+      prewarmError: summary.prewarmError !== undefined ? summary.prewarmError : prewarmError,
+      runLogRecord: null,
+      runLogSaved: null
+    }
+    if (summary.engineError !== undefined) result.engineError = summary.engineError
+    if (runLogSession) {
+      try {
+        const record = runLogSession.finish(result)
+        result.runLogRecord = record
+        if (runLogOptions.persist === false) {
+          result.runLogSaved = Promise.resolve(null)
+        } else {
+          result.runLogSaved = Promise.resolve()
+            .then(() => saveRunLogRecord(record))
+            .catch((error) => {
+              result.runLogSaveError = error
+              return null
+            })
+        }
+      } catch (error) {
+        result.runLogError = error
+        result.runLogSaved = Promise.resolve(null)
+      }
+    }
+    finalizedSummary = result
+    return result
+  }
 
   const notifyCancelWaiters = () => {
     const waiters = Array.from(cancelWaiters)
@@ -213,7 +319,7 @@ export function runGrabEngine(options = {}) {
         // 忽略
       }
     })
-    log(`${message}：cancelled_in_flight=${entries.length}，已 abort 剩余在途请求`, 'warn')
+    stageLog('engine', `${message}：cancelled_in_flight=${entries.length}，已 abort 剩余在途请求`, 'warn')
   }
 
   const scheduleGraceAbort = () => {
@@ -229,6 +335,13 @@ export function runGrabEngine(options = {}) {
     breakerReason = reason
     cancelled = true
     notifyCancelWaiters()
+    if (runLogSession) {
+      try {
+        runLogSession.recordCircuitOpen(reason, message)
+      } catch {
+        // 忽略
+      }
+    }
     log(`熔断触发 reason=${reason}：${message}；已取消该账号所有未发射排程`, 'warn')
     scheduleGraceAbort()
     return true
@@ -238,6 +351,7 @@ export function runGrabEngine(options = {}) {
     if (userCancelled) return
     userCancelled = true
     cancelled = true
+    recordEvent('warn', 'engine', '用户主动停止任务')
     if (graceTimer) {
       clearTimeout(graceTimer)
       graceTimer = null
@@ -327,10 +441,33 @@ export function runGrabEngine(options = {}) {
   }
 
   const emitShot = (diagnostic) => {
+    if (runLogSession) {
+      try {
+        runLogSession.recordShot(diagnostic)
+      } catch {
+        // 忽略
+      }
+    }
     try {
       onShot(diagnostic)
     } catch {
       // 回调异常不影响引擎
+    }
+    if (runLogSession) {
+      try {
+        const rttText = diagnostic.rttMs === null || diagnostic.rttMs === undefined
+          ? '--'
+          : formatNumber(diagnostic.rttMs)
+        runLogSession.recordEvent(
+          diagnostic.outcome && diagnostic.outcome.kind === 'success' ? 'info' : 'warn',
+          'shot',
+          `第 ${diagnostic.shotIndex} 枪完成 request_id=${diagnostic.requestId} ` +
+          `结果=${outcomeLabel(diagnostic.outcome)} RTT=${rttText}ms ` +
+          `业务=${diagnostic.businessCode || '--'}/${diagnostic.businessMsg || '--'}`
+        )
+      } catch {
+        // 忽略
+      }
     }
     const estimated = diagnostic.estimatedServerArrivalUnixMs === null ||
       diagnostic.estimatedServerArrivalUnixMs === undefined
@@ -460,6 +597,11 @@ export function runGrabEngine(options = {}) {
     if (business.kind === 'success') {
       successCount += 1
       diagnostic.outcome = { kind: 'success' }
+      recordEvent(
+        'info',
+        'success',
+        `抢到票了！request_id=${launch.requestId} shot_index=${launch.shotIndex}`
+      )
       if (successCount >= safe.targetSuccesses) {
         diagnostic.circuitBreakerTripped = tripBreaker(
           TerminalReason.SuccessTargetReached,
@@ -534,7 +676,7 @@ export function runGrabEngine(options = {}) {
       const sendMono = monotonicNow()
       const actualLaunchServerMs = serverMsAt(clock, sendMono)
       sentShots += 1
-      log(`第 ${launch.shotIndex} 枪发射 request_id=${launch.requestId}`, 'info')
+      stageLog('shot', `第 ${launch.shotIndex} 枪发射 request_id=${launch.requestId}`, 'info')
 
       let handle
       try {
@@ -593,14 +735,17 @@ export function runGrabEngine(options = {}) {
     }
   }
 
-  const promise = (async () => {
+  const runBody = async () => {
     const emptySummary = () => ({
       plannedShots: 0,
       sentShots,
       cancelledShots,
       successCount,
       breakerReason,
-      cancelledByCaller: userCancelled
+      cancelledByCaller: userCancelled,
+      clock: clockInfo,
+      prewarmSuccess,
+      prewarmError
     })
 
     const approximateTargetMono = monotonicNow() + (targetServerMs - Date.now())
@@ -609,23 +754,29 @@ export function runGrabEngine(options = {}) {
       const coarse = await bootstrapClock(probeOnce)
       if (coarse) {
         mainStartMono = targetMonoForServerMs(coarse, targetServerMs) - timeline.mainSyncStartBeforeMs
-        log(
+        stageLog(
+          'clock_sync',
           `启动粗校准完成 offset=${coarse.offsetMs >= 0 ? '+' : ''}${formatNumber(coarse.offsetMs)}ms ` +
           `source=${SOURCE_LABEL[coarse.source] || coarse.source}，已校正主校准等待时刻`,
           'info'
         )
       }
     }
-    if (cancelled) return emptySummary()
+    if (cancelled) return finalizeRunLog(emptySummary())
 
     const mainStartUnix = Date.now() + (mainStartMono - monotonicNow())
-    log(`等待进入主校准窗口（预计于 ${formatHms(mainStartUnix)} 开始）`, 'info')
-    if (!(await waitUntilCoarse(mainStartMono))) return emptySummary()
+    stageLog('timeline', `等待进入主校准窗口（预计于 ${formatHms(mainStartUnix)} 开始）`, 'info')
+    if (!(await waitUntilCoarse(mainStartMono))) return finalizeRunLog(emptySummary())
 
-    log('开始主校准采样：优先毫秒时间戳，其次跨秒边沿探测/min-RTT 滤波', 'info')
+    stageLog('clock_sync', '开始主校准采样：优先毫秒时间戳，其次跨秒边沿探测/min-RTT 滤波', 'info')
     const main = await calibrateMain(probeOnce, timeSyncPolicy, { isCancelled: () => cancelled })
-    if (cancelled) return emptySummary()
-    log(
+    probeSuccessCount = Number.isFinite(Number(main.diagnostics.successfulSamples))
+      ? Math.max(0, Math.trunc(Number(main.diagnostics.successfulSamples)))
+      : null
+    clockInfo = clockInfoFromCalibration(main.calibration, probeSuccessCount)
+    if (cancelled) return finalizeRunLog(emptySummary())
+    stageLog(
+      'clock_sync',
       `主校准完成 source=${SOURCE_LABEL[main.calibration.source] || main.calibration.source} ` +
       `offset=${main.calibration.offsetMs >= 0 ? '+' : ''}${formatNumber(main.calibration.offsetMs)}ms ` +
       `min_rtt=${formatNumber(main.calibration.minRttMs)}ms ` +
@@ -637,7 +788,8 @@ export function runGrabEngine(options = {}) {
     )
     if (timeSyncPolicy.enableEdgeProbing) {
       if (main.diagnostics.edgeBoundaryServerMs !== null) {
-        log(
+        stageLog(
+          'clock_sync',
           `边沿探测完成：采样 ${main.diagnostics.edgeProbeAttempts} 次，` +
           `有效样本 ${main.diagnostics.edgeProbeSamples} 个，捕捉到 HTTP Date 秒跳变边沿 ` +
           `server_ms=${main.diagnostics.edgeBoundaryServerMs}，` +
@@ -647,64 +799,77 @@ export function runGrabEngine(options = {}) {
         )
       }
       if (main.diagnostics.edgeDegradationReason) {
-        log(
+        stageLog(
+          'clock_sync',
           `边沿探测降级：${main.diagnostics.edgeDegradationReason}` +
           `（探测采样 ${main.diagnostics.edgeProbeAttempts} 次，有效样本 ${main.diagnostics.edgeProbeSamples} 个）`,
           'warn'
         )
       }
     } else {
-      log('跨秒边缘探测已关闭（enable_edge_probing=false），使用低频 min-RTT 滤波', 'info')
+      stageLog('clock_sync', '跨秒边缘探测已关闭（enable_edge_probing=false），使用低频 min-RTT 滤波', 'info')
     }
     if (main.calibration.source === ClockSource.LocalFallback) {
-      log('所有服务器对时请求均失败，已显著降级为本地系统时钟', 'error')
+      stageLog('clock_sync', '所有服务器对时请求均失败，已显著降级为本地系统时钟', 'error')
     }
 
     let clock = main.calibration
     let targetMono = targetMonoForServerMs(clock, targetServerMs)
     const reviewAtMono = targetMono - timeline.reviewSyncStartBeforeMs
-    if (!(await waitUntilCoarse(reviewAtMono))) return emptySummary()
+    if (!(await waitUntilCoarse(reviewAtMono))) return finalizeRunLog(emptySummary())
 
     const review = await reviewClock(clock, probeOnce, timeSyncPolicy, { isCancelled: () => cancelled })
-    if (cancelled) return emptySummary()
-    log(`临近复核：${review.reason}`, review.updated ? 'info' : 'warn')
+    if (cancelled) return finalizeRunLog(emptySummary())
+    stageLog('clock_sync', `临近复核：${review.reason}`, review.updated ? 'info' : 'warn')
+    if (review.observedRttMs !== null && review.observedRttMs !== undefined) {
+      probeSuccessCount = (probeSuccessCount || 0) + 1
+    }
     clock = review.calibration
+    clockInfo = clockInfoFromCalibration(clock, probeSuccessCount)
     targetMono = targetMonoForServerMs(clock, targetServerMs)
 
     const prewarmAtMono = targetMono - timeline.prewarmStartBeforeMs
-    if (!(await waitUntilCoarse(prewarmAtMono))) return emptySummary()
+    if (!(await waitUntilCoarse(prewarmAtMono))) return finalizeRunLog(emptySummary())
     const prewarm = await warmConnection()
-    if (cancelled) return emptySummary()
+    if (cancelled) return finalizeRunLog(emptySummary())
     if (prewarm.status === 'valid') {
-      log('长连接预热完成，ses_id 校验有效', 'info')
+      prewarmSuccess = true
+      prewarmError = null
+      stageLog('prewarm', '长连接预热完成，ses_id 校验有效', 'info')
     } else if (prewarm.status === 'session_expired') {
+      prewarmSuccess = false
+      prewarmError = '预热校验发现 ses_id 已失效'
       tripBreaker(TerminalReason.SessionExpired, '预热校验发现 ses_id 已失效')
-      return emptySummary()
+      return finalizeRunLog(emptySummary())
     } else {
-      log(`连接预热/会话复核暂不可用，继续等待目标时刻: ${prewarm.reason}`, 'warn')
+      prewarmSuccess = false
+      prewarmError = prewarm.reason || '连接预热不可用'
+      stageLog('prewarm', `连接预热/会话复核暂不可用，继续等待目标时刻: ${prewarm.reason}`, 'warn')
     }
 
     const prepareAtMono = targetMono - timeline.prepareBeforeMs
-    if (!(await waitUntilCoarse(prepareAtMono))) return emptySummary()
+    if (!(await waitUntilCoarse(prepareAtMono))) return finalizeRunLog(emptySummary())
     let preparedShots
     try {
       preparedShots = Array.from({ length: safe.runCount }, (_, index) => buildExchangePrepared(index))
     } catch (error) {
-      log(`请求预处理失败: ${error.message || error}`, 'error')
-      return emptySummary()
+      stageLog('prepare', `请求预处理失败: ${error.message || error}`, 'error')
+      return finalizeRunLog(emptySummary())
     }
-    log(
+    stageLog(
+      'prepare',
       `已提前完成 ${preparedShots.length} 个请求的 RSA 加密与 3DES 字段预处理，` +
       '发射前仅填充 timestamp 并签名',
       'info'
     )
 
-    if (cancelled) return emptySummary()
+    if (cancelled) return finalizeRunLog(emptySummary())
     const targetUnixNow = Date.now() + (targetMono - monotonicNow())
     const targetServerNow = serverMsAt(clock, monotonicNow())
     const targetForPlan = targetServerMs
     const launches = buildLaunchPlan(safe, clock.minRttMs, targetForPlan)
-    log(
+    stageLog(
+      'timeline',
       `开始按波次排班：目标=${formatHmsMs(targetUnixNow)} 模式=${safe.waveMode === WaveMode.Standard ? '标准' : '优化'} ` +
       `次数=${launches.length} 间隔=${effectiveIntervalMs(safe.waveMode, safe.intervalMs)}ms ` +
       `硬下限=${safe.minIntervalMs}ms 并发上限=${safe.maxInFlight} ` +
@@ -721,15 +886,48 @@ export function runGrabEngine(options = {}) {
       graceTimer = null
     }
 
-    return {
+    return finalizeRunLog({
       plannedShots: launches.length,
       sentShots,
       cancelledShots,
       successCount,
       breakerReason,
-      cancelledByCaller: userCancelled
+      cancelledByCaller: userCancelled,
+      clock: clockInfo,
+      prewarmSuccess,
+      prewarmError
+    })
+  }
+
+  const promise = runBody().catch((error) => {
+    recordEvent('error', 'engine', `抢券引擎异常: ${error && error.message ? error.message : error}`)
+    let summary = null
+    try {
+      summary = finalizeRunLog({
+        plannedShots: 0,
+        sentShots,
+        cancelledShots,
+        successCount,
+        breakerReason,
+        cancelledByCaller: userCancelled,
+        clock: clockInfo,
+        prewarmSuccess,
+        prewarmError,
+        engineError: error && error.message ? error.message : String(error)
+      })
+    } catch {
+      summary = null
     }
-  })()
+    if (error && typeof error === 'object') {
+      try {
+        error.runLogRecord = summary ? summary.runLogRecord : null
+        error.runLogSaved = summary ? summary.runLogSaved : null
+      } catch {
+        // 忽略
+      }
+    }
+    throw error
+  })
 
   return { promise, cancel }
 }

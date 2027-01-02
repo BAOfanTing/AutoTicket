@@ -13,7 +13,11 @@ const DEFAULT_API_BASE = 'https://www.relx5th.space'
 const PATH_ONLINE = '/api/v1/online'
 const PATH_GRAB = '/api/v1/grab'
 const PATH_STATS = '/api/v1/stats'
+const PATH_RUN_LOGS = '/api/v1/run-logs'
 const TIMEOUT = 3000 // ms
+// 运行日志上传：单次 8s 超时，仅对临时错误最多重试 3 次（与桌面端 stats.rs 对齐）
+export const RUN_LOG_UPLOAD_TIMEOUT_MS = 8000
+export const RUN_LOG_UPLOAD_RETRY_DELAYS_MS = Object.freeze([500, 1000, 2000])
 // 匿名平台标识：小程序端固定 miniapp（桌面 exe 为 desktop，Android APK 为 android）
 export const REPORT_PLATFORM = 'miniapp'
 
@@ -49,6 +53,18 @@ function _generateId() {
 }
 
 // ================= 对外接口 =================
+/** 重新读取本地配置（配置更新后或测试中调用） */
+export function reloadStatsConfig() {
+  _loaded = false
+  _ensureReady()
+}
+
+/** 当前统计服务地址（未配置时为空字符串） */
+export function getStatsApiBase() {
+  _ensureReady()
+  return _apiBase
+}
+
 export function isStatsEnabled() {
   _ensureReady()
   return !!_apiBase
@@ -180,4 +196,230 @@ export async function fetchStats() {
     // 老版本服务端没有该字段时按 true 处理。
     stats_enabled: data.stats_enabled !== false
   }
+}
+
+// ================= 运行日志上传 =================
+// 与 desktop-rs/src/stats.rs 的 RunLogUploadErrorKind 对齐
+export const RUN_LOG_UPLOAD_ERROR_KINDS = Object.freeze({
+  Config: 'config',
+  Network: 'network',
+  Timeout: 'timeout',
+  Server: 'server',
+  Business: 'business'
+})
+
+export class RunLogUploadError extends Error {
+  constructor(kind, message, options = {}) {
+    super(String(message || '上传运行日志失败'))
+    this.name = 'RunLogUploadError'
+    this.kind = kind
+    this.retryable = Boolean(options.retryable)
+    this.http_status = options.httpStatus === undefined ? null : options.httpStatus
+    this.business_code = options.businessCode === undefined ? null : options.businessCode
+    this.attempts = Number.isFinite(Number(options.attempts)) ? Number(options.attempts) : 0
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0)))
+}
+
+function parseRunLogUploadResponse(res, runId) {
+  const statusCode = Number(res && res.statusCode) || 0
+  let body = res ? res.data : null
+  if (typeof body === 'string') {
+    try {
+      body = JSON.parse(body)
+    } catch {
+      body = null
+    }
+  }
+  const serverMessage = body && typeof body === 'object'
+    ? String(body.message !== undefined && body.message !== null ? body.message : (body.msg || '')).trim()
+    : ''
+
+  if (statusCode < 200 || statusCode >= 300) {
+    const retryable = statusCode === 429 || statusCode >= 500
+    const kind = retryable ? RUN_LOG_UPLOAD_ERROR_KINDS.Server : RUN_LOG_UPLOAD_ERROR_KINDS.Business
+    const label = retryable ? '服务器错误' : '请求被服务端拒绝'
+    const message = serverMessage
+      ? `${label} (HTTP ${statusCode}): ${serverMessage}`
+      : `${label} (HTTP ${statusCode})`
+    throw new RunLogUploadError(kind, message, { retryable, httpStatus: statusCode })
+  }
+
+  if (!body || typeof body !== 'object') {
+    throw new RunLogUploadError(
+      RUN_LOG_UPLOAD_ERROR_KINDS.Server,
+      '服务器响应不是合法 JSON',
+      { retryable: false, httpStatus: statusCode }
+    )
+  }
+  if (body.code === undefined || body.code === null) {
+    throw new RunLogUploadError(
+      RUN_LOG_UPLOAD_ERROR_KINDS.Server,
+      '服务器响应缺少业务 code',
+      { retryable: false, httpStatus: statusCode }
+    )
+  }
+  const code = Number(body.code)
+  if (code !== 0) {
+    const message = serverMessage
+      ? `业务错误 (code=${body.code}): ${serverMessage}`
+      : `业务错误 (code=${body.code})`
+    throw new RunLogUploadError(RUN_LOG_UPLOAD_ERROR_KINDS.Business, message, {
+      retryable: false,
+      httpStatus: statusCode,
+      businessCode: Number.isFinite(code) ? code : null
+    })
+  }
+
+  const data = body.data && typeof body.data === 'object' ? body.data : {}
+  const uploadId = String(data.upload_id === undefined || data.upload_id === null ? '' : data.upload_id).trim()
+  if (!uploadId) {
+    throw new RunLogUploadError(
+      RUN_LOG_UPLOAD_ERROR_KINDS.Server,
+      '服务器响应缺少 upload_id',
+      { retryable: false, httpStatus: statusCode }
+    )
+  }
+  const responseRunId = String(data.run_id === undefined || data.run_id === null ? '' : data.run_id).trim()
+  if (responseRunId && runId && responseRunId !== runId) {
+    throw new RunLogUploadError(
+      RUN_LOG_UPLOAD_ERROR_KINDS.Business,
+      '服务端返回的 run_id 与本地记录不一致',
+      { retryable: false, httpStatus: statusCode }
+    )
+  }
+  const uploadedAt = String(data.uploaded_at === undefined || data.uploaded_at === null ? '' : data.uploaded_at).trim()
+  return {
+    upload_id: uploadId,
+    run_id: responseRunId || runId || '',
+    uploaded_at: uploadedAt || new Date().toISOString()
+  }
+}
+
+function uploadRunLogOnce(url, payload, timeoutMs, runId) {
+  return new Promise((resolve, reject) => {
+    let uniApi = null
+    try {
+      if (typeof uni !== 'undefined') uniApi = uni
+    } catch {
+      uniApi = null
+    }
+    if (!uniApi || typeof uniApi.request !== 'function') {
+      reject(new RunLogUploadError(
+        RUN_LOG_UPLOAD_ERROR_KINDS.Network,
+        '当前运行环境不支持网络请求',
+        { retryable: false }
+      ))
+      return
+    }
+    let settled = false
+    const finish = (callback, value) => {
+      if (settled) return
+      settled = true
+      callback(value)
+    }
+    try {
+      uniApi.request({
+        url,
+        method: 'POST',
+        timeout: timeoutMs,
+        data: payload,
+        header: { 'Content-Type': 'application/json;charset=UTF-8' },
+        success: (res) => {
+          try {
+            finish(resolve, parseRunLogUploadResponse(res, runId))
+          } catch (error) {
+            finish(reject, error)
+          }
+        },
+        fail: (err) => {
+          const errMsg = String((err && err.errMsg) || '网络请求失败')
+          if (/timeout|超时/i.test(errMsg)) {
+            finish(reject, new RunLogUploadError(
+              RUN_LOG_UPLOAD_ERROR_KINDS.Timeout,
+              `上传超时: ${errMsg}`,
+              { retryable: true }
+            ))
+          } else {
+            finish(reject, new RunLogUploadError(
+              RUN_LOG_UPLOAD_ERROR_KINDS.Network,
+              `网络错误: ${errMsg}`,
+              { retryable: true }
+            ))
+          }
+        }
+      })
+    } catch (error) {
+      finish(reject, new RunLogUploadError(
+        RUN_LOG_UPLOAD_ERROR_KINDS.Network,
+        `网络错误: ${error && error.message ? error.message : error}`,
+        { retryable: true }
+      ))
+    }
+  })
+}
+
+/**
+ * 上传一份脱敏后的运行日志 JSON 到 POST {stats_api_base}/api/v1/run-logs。
+ *
+ * - 同一 run_id 在每次重试中复用，服务端按 run_id 幂等；
+ * - 统计服务地址为空直接返回明确的 Config 错误；
+ * - 仅对 Network / Timeout / HTTP 429 / HTTP 5xx 临时错误最多重试 3 次；
+ * - 业务错误、HTTP 4xx、配置错误不重试；失败不抛出未捕获异常，由调用方展示原因。
+ *
+ * @param {Object} payload 运行日志 record JSON
+ * @param {Object} [options] 可选：apiBase / timeoutMs / retryDelaysMs
+ * @returns {Promise<{upload_id: string, run_id: string, uploaded_at: string}>}
+ */
+export async function uploadRunLog(payload, options = {}) {
+  const base = String(
+    options.apiBase !== undefined ? options.apiBase : getStatsApiBase()
+  ).trim()
+  if (!base) {
+    throw new RunLogUploadError(
+      RUN_LOG_UPLOAD_ERROR_KINDS.Config,
+      '未配置统计服务地址，无法上传运行日志',
+      { retryable: false }
+    )
+  }
+  const runId = String(payload && payload.run_id ? payload.run_id : '').trim()
+  const url = `${base.replace(/\/+$/, '')}${PATH_RUN_LOGS}`
+  const timeoutMs = Number(options.timeoutMs) > 0
+    ? Number(options.timeoutMs)
+    : RUN_LOG_UPLOAD_TIMEOUT_MS
+  const retryDelays = Array.isArray(options.retryDelaysMs)
+    ? options.retryDelaysMs
+    : RUN_LOG_UPLOAD_RETRY_DELAYS_MS
+  const maxRetries = Math.max(0, Math.min(3, retryDelays.length))
+  let lastError = null
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    if (attempt > 0) {
+      await sleep(retryDelays[attempt - 1])
+    }
+    try {
+      return await uploadRunLogOnce(url, payload, timeoutMs, runId)
+    } catch (error) {
+      const uploadError = error instanceof RunLogUploadError
+        ? error
+        : new RunLogUploadError(
+          RUN_LOG_UPLOAD_ERROR_KINDS.Network,
+          `上传运行日志失败: ${error && error.message ? error.message : error}`,
+          { retryable: true }
+        )
+      uploadError.attempts = attempt + 1
+      lastError = uploadError
+      if (!uploadError.retryable || attempt >= maxRetries) {
+        throw uploadError
+      }
+    }
+  }
+  throw lastError || new RunLogUploadError(
+    RUN_LOG_UPLOAD_ERROR_KINDS.Network,
+    '上传运行日志失败',
+    { retryable: false }
+  )
 }

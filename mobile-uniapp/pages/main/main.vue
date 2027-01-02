@@ -174,11 +174,25 @@
     <view class="card">
       <view class="card-head">
         <text class="title">运行日志</text>
-        <!-- 日志范围切换：全部账号 / 仅当前账号 -->
-        <view class="log-filter" @click="showAllLogs = !showAllLogs">
-          <text class="log-filter-text">{{ showAllLogs ? '全部账号' : '仅当前' }}</text>
+        <view class="log-head-actions">
+          <!-- 上传本次日志：无记录禁用 / 有未上传可点 / 正在上传... / 已上传 / 上传失败，可重试 -->
+          <button
+            class="run-log-upload-btn"
+            :class="{ 'run-log-upload-btn-disabled': runLogButtonState.disabled }"
+            :disabled="runLogButtonState.disabled"
+            @click="openRunLogUploadModal"
+          >{{ runLogButtonState.text }}</button>
+          <!-- 日志范围切换：全部账号 / 仅当前账号 -->
+          <view class="log-filter" @click="showAllLogs = !showAllLogs">
+            <text class="log-filter-text">{{ showAllLogs ? '全部账号' : '仅当前' }}</text>
+          </view>
         </view>
       </view>
+      <view
+        v-if="runLogStatusLine"
+        class="run-log-status-line"
+        :class="`run-log-status-${runLogStatusLine.kind}`"
+      >{{ runLogStatusLine.text }}</view>
       <scroll-view scroll-y class="log-box">
         <view
           class="log-line"
@@ -188,6 +202,46 @@
         >{{ typeof item === 'object' ? item.text : item }}</view>
         <view v-if="visibleLogs.length === 0" class="log-empty">暂无日志</view>
       </scroll-view>
+    </view>
+
+    <!-- 运行日志上传确认弹窗：先展示摘要与上传内容/隐私说明，用户确认后才上传 -->
+    <view v-if="runLogModalVisible" class="modal-mask" @click.self="closeRunLogUploadModal">
+      <view class="modal-card">
+        <text class="modal-title">上传运行日志</text>
+        <text class="modal-subtitle">请确认本次记录摘要与上传内容说明，确认后才会发送到统计服务</text>
+        <scroll-view scroll-y class="modal-summary">
+          <view
+            class="run-log-summary-row"
+            v-for="row in runLogSummaryRows"
+            :key="row.label"
+          >
+            <text class="run-log-summary-label">{{ row.label }}</text>
+            <text class="run-log-summary-value">{{ row.value }}</text>
+          </view>
+        </scroll-view>
+        <view class="run-log-privacy">
+          <text class="run-log-privacy-title">上传内容与隐私说明</text>
+          <text class="run-log-privacy-text">仅上传本次抢券任务的结构化诊断数据：配置、真实校时结果、连接预热结果、运行摘要、每枪诊断（射次/时间/耗时/业务码/结果）与阶段事件日志。</text>
+          <text class="run-log-privacy-text">不会上传手机号、真实姓名、login_name、user_id、ses_id、密码、短信验证码、token、完整认证报文、raw_response、RSA 私钥/签名/会话密钥或任何账号标识；仅附带匿名设备 client_id。事件与错误文本上传前会脱敏并限制长度。</text>
+        </view>
+        <view
+          v-if="runLogModalStatus"
+          class="run-log-upload-status"
+          :class="`run-log-status-${runLogModalStatus.kind}`"
+        >{{ runLogModalStatus.text }}</view>
+        <view class="modal-actions">
+          <button
+            class="btn btn-outline flex-1"
+            :disabled="runLogUploading"
+            @click="closeRunLogUploadModal"
+          >{{ runLogModalCancelText }}</button>
+          <button
+            class="btn btn-primary flex-1"
+            :disabled="!canConfirmRunLogUpload"
+            @click="confirmUploadRunLog"
+          >{{ runLogModalConfirmText }}</button>
+        </view>
+      </view>
     </view>
   </view>
 </template>
@@ -199,8 +253,13 @@ import { runDailyTaskWorkflow, isDailyTaskComplete, grabCrypto } from '../../src
 import { loadAuth, loadConfig, saveProfiles, loadProfiles, saveActiveProfileIndex, loadActiveProfileIndex } from '../../src/utils/storage'
 import { formatDateTime, getNextRunTime, parseDateTime } from '../../src/utils/time'
 import { queryUserInfo } from '../../src/services/authService'
-import { isStatsEnabled, fetchStats, reportOnline, reportOffline, reportGrab } from '../../src/services/statsService'
+import { isStatsEnabled, fetchStats, reportOnline, reportOffline, reportGrab, getClientId } from '../../src/services/statsService'
 import { runGrabEngine } from '../../src/services/grabEngine'
+import {
+  uploadSavedRunLog,
+  latestRunLogSummary,
+  getRunLogUploadButtonState
+} from '../../src/services/runLog'
 
 // ==================== 多开 Profile 管理 ====================
 /** 最多账号数：与 Python 版 3 个圆形头像槽位一致 */
@@ -595,6 +654,200 @@ function appendLog(message, profile) {
   }
 }
 
+// ==================== 运行日志上传 ====================
+/** 最近一次抢券任务运行日志摘要（来自本地 run_logs 存储，重启后可恢复） */
+const latestRunLog = ref(null)
+const runLogUploading = ref(false)
+const runLogUploadError = ref('')
+const runLogUploadId = ref('')
+const runLogModalVisible = ref(false)
+
+const runLogButtonState = computed(() => getRunLogUploadButtonState({
+  latest: latestRunLog.value,
+  uploading: runLogUploading.value,
+  failed: Boolean(runLogUploadError.value),
+  error: runLogUploadError.value
+}))
+
+const canConfirmRunLogUpload = computed(() =>
+  !runLogUploading.value &&
+  Boolean(latestRunLog.value) &&
+  !latestRunLog.value.uploaded
+)
+
+const runLogModalConfirmText = computed(() => {
+  if (runLogUploading.value) return '正在上传...'
+  if (latestRunLog.value && latestRunLog.value.uploaded) return '已上传'
+  return runLogUploadError.value ? '重试上传' : '确认上传'
+})
+
+const runLogModalCancelText = computed(() => (
+  latestRunLog.value && latestRunLog.value.uploaded && !runLogUploading.value ? '关闭' : '取消'
+))
+
+const runLogStatusLine = computed(() => {
+  if (runLogUploading.value) {
+    return { kind: 'info', text: '正在上传运行日志，请稍候...' }
+  }
+  if (runLogUploadError.value) {
+    return { kind: 'error', text: `上传失败：${runLogUploadError.value}` }
+  }
+  if (latestRunLog.value && latestRunLog.value.uploaded) {
+    const uploadId = latestRunLog.value.upload_id || runLogUploadId.value
+    return {
+      kind: 'success',
+      text: uploadId ? `上传成功，upload_id：${uploadId}` : '上传成功'
+    }
+  }
+  return null
+})
+
+const runLogModalStatus = computed(() => runLogStatusLine.value)
+
+function formatRunLogValue(value) {
+  return value === null || value === undefined || value === '' ? '--' : String(value)
+}
+
+function formatRunLogTime(value) {
+  if (!value) return '--'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return String(value)
+  const pad = (num) => String(num).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
+    `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+function formatRunLogExchange(exchangeId) {
+  const map = { '9': '2元券 (9)', '10': '4元券 (10)', '11': '6元券 (11)' }
+  return map[String(exchangeId)] || formatRunLogValue(exchangeId)
+}
+
+function formatRunLogWaveMode(mode) {
+  if (mode === 'standard') return '标准'
+  if (mode === 'optimized') return '优化'
+  return formatRunLogValue(mode)
+}
+
+function formatRunLogBreaker(reason) {
+  if (!reason) return '无'
+  const map = {
+    success_target_reached: '达到目标成功数',
+    session_expired: '会话失效',
+    risk_controlled: '触发风控',
+    sold_out: '已抢完',
+    limit_reached: '兑换上限',
+    claim_limit_reached: '领取上限',
+    activity_ended: '活动结束'
+  }
+  return map[reason] ? `${map[reason]} (${reason})` : String(reason)
+}
+
+const runLogSummaryRows = computed(() => {
+  const record = latestRunLog.value
+  if (!record) return []
+  const rows = []
+  rows.push({
+    label: '运行时间',
+    value: `${formatRunLogTime(record.started_at)} ~ ${formatRunLogTime(record.finished_at)}`
+  })
+  rows.push({ label: '目标时间', value: formatRunLogTime(record.target_server_time) })
+  rows.push({
+    label: '版本/平台',
+    value: `v${record.app_version || '--'} · ${record.platform === 'miniapp' ? '小程序' : formatRunLogValue(record.platform)}`
+  })
+  rows.push({
+    label: '配置',
+    value: `券类型 ${formatRunLogExchange(record.exchange_id)} · 次数 ${formatRunLogValue(record.run_count)} · ` +
+      `间隔 ${formatRunLogValue(record.interval_ms)}ms · 波次 ${formatRunLogWaveMode(record.wave_mode)}`
+  })
+  rows.push({
+    label: '枪数',
+    value: `排班 ${formatRunLogValue(record.planned_shots)} · 实发 ${formatRunLogValue(record.sent_shots)} · ` +
+      `取消 ${formatRunLogValue(record.cancelled_shots)}`
+  })
+  rows.push({ label: '成功数', value: formatRunLogValue(record.success_count) })
+  rows.push({ label: '熔断原因', value: formatRunLogBreaker(record.breaker_reason) })
+  rows.push({
+    label: '主动停止',
+    value: record.cancelled_by_caller === true ? '是' : (record.cancelled_by_caller === false ? '否' : '--')
+  })
+  rows.push({
+    label: '记录内容',
+    value: `shots ${record.shots_count ?? 0} 条 · events ${record.events_count ?? 0} 条 · ` +
+      `校时源 ${record.clock_source || '--'}`
+  })
+  rows.push({ label: 'run_id', value: record.run_id })
+  rows.push({
+    label: '上传状态',
+    value: record.uploaded
+      ? `已上传${record.upload_id ? ` · ${record.upload_id}` : ''}`
+      : '未上传'
+  })
+  return rows
+})
+
+/** 从本地存储恢复最近一次运行日志摘要（重启后调用） */
+async function refreshLatestRunLog() {
+  try {
+    const latest = await latestRunLogSummary()
+    const previousId = latestRunLog.value ? latestRunLog.value.run_id : ''
+    if (!latest) {
+      if (!runLogUploading.value) latestRunLog.value = null
+      return
+    }
+    // 正在上传时不要被新的本地扫描结果覆盖上传中/失败状态
+    if (runLogUploading.value && latest.run_id !== previousId) return
+    if (latest.run_id !== previousId && !runLogUploading.value) {
+      runLogUploadError.value = ''
+      runLogUploadId.value = latest.uploaded ? (latest.upload_id || '') : ''
+    }
+    if (latest.uploaded) {
+      runLogUploadId.value = latest.upload_id || runLogUploadId.value
+      runLogUploadError.value = ''
+    }
+    latestRunLog.value = latest
+  } catch {
+    // 读取失败保留当前状态，不影响主流程
+  }
+}
+
+function openRunLogUploadModal() {
+  if (runLogUploading.value) return
+  if (!latestRunLog.value || latestRunLog.value.uploaded) return
+  runLogModalVisible.value = true
+}
+
+function closeRunLogUploadModal() {
+  if (runLogUploading.value) return
+  runLogModalVisible.value = false
+}
+
+async function confirmUploadRunLog() {
+  if (runLogUploading.value) return
+  const target = latestRunLog.value
+  if (!target || target.uploaded) return
+  const targetRunId = target.run_id
+  runLogUploading.value = true
+  runLogUploadError.value = ''
+  try {
+    const result = await uploadSavedRunLog(targetRunId, { clientId: getClientId() })
+    runLogUploadId.value = result && result.upload_id ? result.upload_id : ''
+    if (latestRunLog.value && latestRunLog.value.run_id === targetRunId) {
+      latestRunLog.value = {
+        ...latestRunLog.value,
+        uploaded: true,
+        upload_id: runLogUploadId.value,
+        uploaded_at: result && result.uploaded_at ? result.uploaded_at : ''
+      }
+    }
+  } catch (error) {
+    runLogUploadError.value = error && error.message ? error.message : String(error || '未知错误')
+  } finally {
+    runLogUploading.value = false
+    refreshLatestRunLog()
+  }
+}
+
 // ==================== 任务操作 ====================
 
 /** 停止当前账号的兑换任务（不影响其他账号） */
@@ -657,6 +910,10 @@ async function startProgram() {
       waveMode,
       targetSuccesses: 1,
       crypto: grabCrypto,
+      runLog: {
+        clientId: getClientId(),
+        sensitiveLiterals: [ownerProfile.auth.displayName, ownerProfile.name].filter(Boolean)
+      },
       onLog: (message) => appendLog(message, ownerProfile),
       onSuccess: (success) => {
         reportGrab(success.exchangeId, accountKey, success.requestId, {
@@ -678,6 +935,12 @@ async function startProgram() {
 
     try {
       const summary = await run.promise
+      // 等待自动落盘完成后再刷新最近记录（不阻塞抢券引擎本身）
+      try {
+        if (summary && summary.runLogSaved) await summary.runLogSaved
+      } catch {
+        // 运行日志保存失败不影响任务结果
+      }
       if (summary.breakerReason) {
         appendLog(`本次任务已熔断结束：${summary.breakerReason}`, ownerProfile)
       } else if (summary.cancelledByCaller || ownerProfile.state.stopRequested) {
@@ -690,12 +953,18 @@ async function startProgram() {
       }
       if (summary.successCount > 0) fetchAndShowStats()
     } catch (error) {
+      try {
+        if (error && error.runLogSaved) await error.runLogSaved
+      } catch {
+        // 忽略
+      }
       appendLog(`抢券引擎异常: ${error.message || error}`, ownerProfile)
     } finally {
       activeGrabRuns.delete(runKey)
       ownerProfile.state.running = false
       ownerProfile.state.timerId = null
       saveProfiles(profiles.value)
+      refreshLatestRunLog()
     }
   } catch (error) {
     p.state.running = false
@@ -998,6 +1267,9 @@ onLoad(async (options) => {
   syncFormFromProfile()
 
   startStatsPolling()
+
+  // 重启后从本地存储恢复最近一次抢券运行日志摘要及上传状态
+  refreshLatestRunLog()
 
   // 登录进来自动检查并补齐每日任务（后台执行，不阻塞界面）
   autoRunDailyTasks()
@@ -1582,6 +1854,13 @@ watch(form, () => { syncProfileFromForm() }, { deep: true })
 }
 
 /* 日志范围切换按钮 */
+.log-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 12rpx;
+  flex-shrink: 0;
+}
+
 .log-filter {
   padding: 6rpx 20rpx;
   border-radius: 9999rpx;
@@ -1594,11 +1873,175 @@ watch(form, () => { syncProfileFromForm() }, { deep: true })
   font-weight: 600;
 }
 
+/* 运行日志上传按钮 */
+.run-log-upload-btn {
+  margin: 0;
+  padding: 0 20rpx;
+  height: 52rpx;
+  line-height: 52rpx;
+  border-radius: 9999rpx;
+  background: #1a73e8;
+  color: #ffffff;
+  font-size: 22rpx;
+  font-weight: 600;
+  border: none;
+  box-sizing: border-box;
+}
+
+.run-log-upload-btn::after {
+  border: none;
+}
+
+.run-log-upload-btn[disabled],
+.run-log-upload-btn-disabled {
+  background: #e8eaed !important;
+  color: #9aa0a6 !important;
+  opacity: 1;
+}
+
+.run-log-status-line {
+  font-size: 21rpx;
+  line-height: 1.45;
+  margin: -8rpx 0 14rpx;
+  word-break: break-all;
+}
+
+.run-log-status-info {
+  color: #1a73e8;
+}
+
+.run-log-status-success {
+  color: #1e8e3e;
+}
+
+.run-log-status-error {
+  color: #d93025;
+}
+
 /* 日志空状态 */
 .log-empty {
   font-size: 22rpx;
   color: #9aa0a6;
   text-align: center;
   padding: 40rpx 0;
+}
+
+/* ---------- 运行日志上传确认弹窗 ---------- */
+.modal-mask {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 999;
+  background: rgba(32, 33, 36, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32rpx;
+  box-sizing: border-box;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 680rpx;
+  max-height: 86vh;
+  background: #ffffff;
+  border-radius: 28rpx;
+  padding: 32rpx;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 8rpx 32rpx rgba(0, 0, 0, 0.18);
+}
+
+.modal-title {
+  font-size: 32rpx;
+  font-weight: 600;
+  color: #1f1f1f;
+  margin-bottom: 10rpx;
+}
+
+.modal-subtitle {
+  font-size: 23rpx;
+  line-height: 1.5;
+  color: #5f6368;
+  margin-bottom: 20rpx;
+}
+
+.modal-summary {
+  max-height: 40vh;
+  background: #f8f9fa;
+  border-radius: 16rpx;
+  padding: 16rpx 20rpx;
+  box-sizing: border-box;
+}
+
+.run-log-summary-row {
+  display: flex;
+  align-items: flex-start;
+  padding: 8rpx 0;
+  border-bottom: 1rpx solid #eceff1;
+}
+
+.run-log-summary-row:last-child {
+  border-bottom: none;
+}
+
+.run-log-summary-label {
+  width: 150rpx;
+  flex-shrink: 0;
+  font-size: 22rpx;
+  color: #5f6368;
+  line-height: 1.5;
+}
+
+.run-log-summary-value {
+  flex: 1;
+  min-width: 0;
+  font-size: 22rpx;
+  color: #1f1f1f;
+  line-height: 1.5;
+  word-break: break-all;
+}
+
+.run-log-privacy {
+  margin-top: 18rpx;
+  padding: 18rpx 20rpx;
+  background: #f8f9fa;
+  border-radius: 16rpx;
+  display: flex;
+  flex-direction: column;
+  gap: 8rpx;
+}
+
+.run-log-privacy-title {
+  font-size: 23rpx;
+  font-weight: 600;
+  color: #1f1f1f;
+}
+
+.run-log-privacy-text {
+  font-size: 21rpx;
+  line-height: 1.55;
+  color: #5f6368;
+}
+
+.run-log-upload-status {
+  margin-top: 16rpx;
+  font-size: 22rpx;
+  line-height: 1.45;
+  word-break: break-all;
+}
+
+.modal-actions {
+  display: flex;
+  gap: 20rpx;
+  margin-top: 24rpx;
+}
+
+.modal-actions .btn {
+  height: 80rpx;
+  font-size: 26rpx;
 }
 </style>
