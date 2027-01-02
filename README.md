@@ -10,7 +10,7 @@
     <a href="#-javascript-版本"><img src="https://img.shields.io/badge/Node.js-14%2B-green?logo=nodedotjs" /></a>
     <a href="#-微信小程序"><img src="https://img.shields.io/badge/WeChat-%E5%B0%8F%E7%A8%8B%E5%BA%8F-07c160?logo=wechat" /></a>
     <a href="#"><img src="https://img.shields.io/badge/%E5%B0%8F%E7%A8%8B%E5%BA%8F-e%E5%AE%B6AutoTicket-07c160" /></a>
-    <a href="#"><img src="https://img.shields.io/badge/version-2.0.1-blue" /></a>
+    <a href="#"><img src="https://img.shields.io/badge/version-2.0.2-blue" /></a>
     <a href="https://t.me/+E-y4vr3ucyM0OTVl"><img src="https://img.shields.io/badge/Telegram-交流群-2ca5e0?logo=telegram" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow" /></a>
   </p>
@@ -101,7 +101,7 @@ powershell -ExecutionPolicy Bypass -File desktop-rs/build.ps1
 也可指定注入版本号：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File desktop-rs/build.ps1 -Version 2.0.1
+powershell -ExecutionPolicy Bypass -File desktop-rs/build.ps1 -Version 2.0.2
 ```
 
 手动运行测试：
@@ -121,7 +121,7 @@ cargo test --manifest-path desktop-rs/Cargo.toml
 
 #### 发布流程
 
-推送 `v*` 格式标签（如 `v2.0.1`）或在 GitHub Actions 中手动触发 `Release Windows EXE`，会自动注入版本号、运行 `cargo test`、构建 `dist/AutoTicket-rs.exe`、执行冒烟测试、生成 `SHA256SUMS.txt` 与 `latest.json` 并发布至 GitHub Releases；客户端支持服务器更新源 / GitHub 更新源切换，并完成应用内下载、SHA256 校验与自动替换重启。
+推送 `v*` 格式标签（如 `v2.0.2`）或在 GitHub Actions 中手动触发 `Release Windows EXE`，会自动注入版本号、运行 `cargo test`、构建 `dist/AutoTicket-rs.exe`、执行冒烟测试、生成 `SHA256SUMS.txt` 与 `latest.json` 并发布至 GitHub Releases；客户端支持服务器更新源 / GitHub 更新源切换，并完成应用内下载、SHA256 校验与自动替换重启。
 
 ---
 
@@ -131,7 +131,7 @@ Tauri v2 界面已适配 Android，与桌面端共用同一套登录、每日任
 
 #### 下载安装
 
-从 [GitHub Releases](https://github.com/BAOfanTing/AutoTicket/releases) 下载最新的 `AutoTicket-<版本号>-android.apk`（当前为 `AutoTicket-2.0.1-android.apk`），同页提供 `SHA256SUMS-android.txt` 校验文件。
+从 [GitHub Releases](https://github.com/BAOfanTing/AutoTicket/releases) 下载最新的 `AutoTicket-<版本号>-android.apk`（当前为 `AutoTicket-2.0.2-android.apk`），同页提供 `SHA256SUMS-android.txt` 校验文件。
 
 - 包体仅包含 `arm64-v8a`，适用于 Android 7.0（API 24）及以上的 64 位手机
 - 允许浏览器或文件管理器“安装未知来源应用”后安装
@@ -141,7 +141,7 @@ Tauri v2 界面已适配 Android，与桌面端共用同一套登录、每日任
 安装前可在 PowerShell 中校验 APK：
 
 ```powershell
-Get-FileHash .\AutoTicket-2.0.1-android.apk -Algorithm SHA256
+Get-FileHash .\AutoTicket-2.0.2-android.apk -Algorithm SHA256
 ```
 
 #### 云端与本地构建
@@ -294,17 +294,27 @@ AutoTicket/
 
 ## 📜 更新日志
 
+### v2.0.2 (2027-01-02)
+
+- 抢券引擎：硬性最小间隔调整为 50ms（0.05s），默认运行间隔 0.1s，运行次数上限放宽至 50
+- 优化波次：前 10 枪密集约 100ms 间隔（-50, 50, 150, …, 850ms），随后过渡 250ms/350ms 再长尾 500ms；RTT/提前量补偿不变
+- 桌面端 / 小程序新增「波次模式：标准 / 优化」开关并持久化；优化模式禁用运行间隔输入且不参与拉长波次，标准模式按用户间隔（>=50ms）等间隔发射
+- 抢票成功上报新增可选策略字段 `wave_mode`、`run_count`、`interval_ms`、`advance_ms`、`shot_index`、`rtt_ms`（不含任何账号身份信息，老服务端可忽略）
+- 统计上报新增匿名平台标识 `platform`（`miniapp` / `desktop` / `android`），文档补充平台细分类字段与老服务端兼容说明
+- 新增抢券运行日志采集与本地保存（桌面端 / Android / 小程序）：按任务隔离、原子写入、最多保留 20 条，记录真实校时/预热遥测、枪级诊断与阶段事件，敏感信息统一脱敏
+- 运行日志支持用户确认后手动上传并展示 `upload_id` / 失败重试；服务端交付 `/api/v1/run-logs` 幂等上传、SQLite 存储与管理员鉴权查询方案（本次未部署线上）
+- CLI 持续请求间隔可配置，默认 100ms、硬性下限 50ms；CLI 无波次策略/UI/统计上报能力
+- 修复：小程序跨天残留的目标时间会导致立即发射全部波次，现规范化到下一个默认时间并在启动前拒绝过期时间
+- 修复：`cancelled_before_send` 的 shot 不再记录实际发射时间（`actual_launch_unix_ms = null`）
+- 合入 11 项中低优先级修复（统计开关、严格 TLS 默认校验与 `AUTOTICKET_INSECURE_TLS` 显式回退、更新清单、Android 构建、移动端与文档等）
+- 版本号升级为 `2.0.2`
+
 ### v2.0.1 (2026-12-29)
 
 - 实时统计看板的「今日最高在线峰值」调整为「今日访问人数」，按自然日对上报客户端去重
 - 统计服务端新增 `visits_today` 字段，`peak_today` 保留兼容
 - 小程序端同步统计字段与多账号心跳上报
-- 抢券引擎：硬性最小间隔调整为 50ms（0.05s），默认运行间隔 0.1s，运行次数上限放宽至 50
-- 优化波次：前 10 枪密集约 100ms 间隔（-50, 50, 150, …, 850ms），随后过渡 250ms/350ms 再长尾 500ms；RTT/提前量补偿不变
-- 桌面端 / 小程序新增「波次模式：标准 / 优化」开关并持久化；优化模式禁用运行间隔输入且不参与拉长波次，标准模式按用户间隔（>=50ms）等间隔发射
-- 抢票成功上报新增可选策略字段 `wave_mode`、`run_count`、`interval_ms`、`advance_ms`、`shot_index`、`rtt_ms`（不含任何账号身份信息，老服务端可忽略）
-- CLI 持续请求间隔可配置，默认 100ms、硬性下限 50ms；CLI 无波次策略/UI/统计上报能力
-- 版本号保持 `2.0.1`
+- 版本号升级为 `2.0.1`
 
 ### v2.0.0 (2026-10-18)
 

@@ -126,6 +126,8 @@ function sanitizeClientId(value) {
 export const FORBIDDEN_KEYS = Object.freeze([
   'raw_response',
   'account_id',
+  'request_id',
+  'requestid',
   'login_name',
   'loginname',
   'user_id',
@@ -185,7 +187,7 @@ function stringLimitForKey(key) {
   }
 }
 
-const SENSITIVE_KV_PATTERN = String.raw`["']?\b(raw_response|account_id|login_name|loginname|user_id|userid|ses_id|sesid|password|passwd|pwd|sms_code|smscode|token|access_token|refresh_token|authorization|real_name|sensitive_name|phone|mobile|name|sign|dec_key|session_key|key)\b["']?\s*[=:]\s*("[^"]*"|'[^']*'|[^\s,;}\]&]+)`
+const SENSITIVE_KV_PATTERN = String.raw`["']?\b(request_id|requestid|raw_response|account_id|login_name|loginname|user_id|userid|ses_id|sesid|password|passwd|pwd|sms_code|smscode|token|access_token|refresh_token|authorization|real_name|sensitive_name|phone|mobile|name|sign|dec_key|session_key|key)\b["']?\s*[=:]\s*("[^"]*"|'[^']*'|[^\s,;}\]&]+)`
 const SENSITIVE_KV_RE = new RegExp(SENSITIVE_KV_PATTERN, 'gi')
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi
 
@@ -238,7 +240,10 @@ export class Sanitizer {
 
   sanitizeText(input) {
     let out = String(input === undefined || input === null ? '' : input)
-    out = out.replace(SENSITIVE_KV_RE, (match, key) => `${key}=${REDACTED}`)
+    out = out.replace(SENSITIVE_KV_RE, (match, key, value) => (
+      // 已脱敏的值保持原样，保证 finish -> 保存 -> 上传多次脱敏幂等
+      String(value || '').startsWith('[REDACTED') ? match : `${key}=${REDACTED}`
+    ))
     out = out.replace(BEARER_RE, `Bearer ${REDACTED}`)
     out = redactPhoneNumbers(out)
     for (const literal of this.literals) {

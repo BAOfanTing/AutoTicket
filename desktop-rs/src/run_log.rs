@@ -257,7 +257,7 @@ impl std::error::Error for RunLogUploadFailure {}
 
 static SENSITIVE_KV_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r#"(?i)["']?\b(login_name|loginname|user_id|userid|ses_id|sesid|password|passwd|pwd|sms_code|smscode|token|access_token|refresh_token|authorization|real_name|sensitive_name|phone|mobile|name|sign|dec_key|session_key|key)\b["']?\s*[=:]\s*("[^"]*"|'[^']*'|[^\s,;}\]&]+)"#,
+        r#"(?i)["']?\b(request_id|requestid|login_name|loginname|user_id|userid|ses_id|sesid|password|passwd|pwd|sms_code|smscode|token|access_token|refresh_token|authorization|real_name|sensitive_name|phone|mobile|name|sign|dec_key|session_key|key)\b["']?\s*[=:]\s*("[^"]*"|'[^']*'|[^\s,;}\]&]+)"#,
     )
     .expect("valid sensitive key-value regex")
 });
@@ -269,6 +269,8 @@ static BEARER_RE: Lazy<Regex> = Lazy::new(|| {
 const FORBIDDEN_KEYS: &[&str] = &[
     "raw_response",
     "account_id",
+    "request_id",
+    "requestid",
     "login_name",
     "loginname",
     "user_id",
@@ -337,7 +339,13 @@ impl Sanitizer {
     pub fn sanitize_text(&self, input: &str) -> String {
         let mut out = SENSITIVE_KV_RE
             .replace_all(input, |caps: &regex::Captures| {
-                format!("{}={}", &caps[1], REDACTED)
+                // Already redacted values stay untouched so repeated sanitization
+                // (finish -> save -> upload) is idempotent.
+                if caps[2].starts_with("[REDACTED") {
+                    caps[0].to_string()
+                } else {
+                    format!("{}={}", &caps[1], REDACTED)
+                }
             })
             .into_owned();
         out = BEARER_RE.replace_all(&out, "Bearer [REDACTED]").into_owned();
@@ -1441,6 +1449,11 @@ mod tests {
         let long_message = format!("token=leak_value {}", "x".repeat(1200));
         session.record_event("info", "shot", &long_message);
         session.record_event(
+            "info",
+            "shot",
+            "抢到票了！request_id=g-request-secret shot_index=1",
+        );
+        session.record_event(
             "warn",
             "engine",
             r#"{"login_name":"zhangsan_login","password":"hunter2","real_name":"张三"}"#,
@@ -1460,6 +1473,7 @@ mod tests {
             "abc.def.ghi",
             "leak_value",
             "张三",
+            "g-request-secret",
         ] {
             assert!(!raw.contains(secret), "secret leaked: {secret}");
         }

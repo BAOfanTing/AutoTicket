@@ -2,8 +2,8 @@
     "name" : "AutoTicket",
     "appid" : "__UNI__F5670CF",
     "description" : "AutoTicket 小程序版",
-    "versionName" : "2.0.1",
-    "versionCode" : "201",
+    "versionName" : "2.0.2",
+    "versionCode" : "202",
     "transformPx" : false,
     "app-plus" : {
         "usingComponents" : true,

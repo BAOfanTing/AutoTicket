@@ -30,7 +30,7 @@ powershell -ExecutionPolicy Bypass -File desktop-rs/build.ps1
 也可指定注入版本号：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File desktop-rs/build.ps1 -Version 2.0.1
+powershell -ExecutionPolicy Bypass -File desktop-rs/build.ps1 -Version 2.0.2
 ```
 
 ### 手动运行测试

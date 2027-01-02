@@ -1,5 +1,6 @@
 dist/
 release/
+run_logs/
 config.json
 config.json.corrupt
 captcha.jpg

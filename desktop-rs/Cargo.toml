@@ -1,6 +1,6 @@
 [package]
 name = "autoticket-rs"
-version = "2.0.1"
+version = "2.0.2"
 description = "AutoTicket desktop application written in Rust with Tauri v2"
 authors = ["BAOfanTing"]
 edition = "2021"

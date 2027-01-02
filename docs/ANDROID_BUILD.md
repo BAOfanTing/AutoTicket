@@ -110,7 +110,7 @@ $env:ANDROID_KEY_PASSWORD = "<key 密码>"
 
 ```powershell
 cd desktop-rs
-$env:AUTOTICKET_VERSION = "2.0.1"
+$env:AUTOTICKET_VERSION = "2.0.2"
 npm run tauri -- android build --apk --target aarch64
 ```
 

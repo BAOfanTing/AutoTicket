@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Optional version override (e.g. 2.0.1); defaults to desktop-rs/src/constants.rs DEFAULT_VERSION"
+        description: "Optional version override (e.g. 2.0.2); defaults to desktop-rs/src/constants.rs DEFAULT_VERSION"
         required: false
         default: ""
       notes:

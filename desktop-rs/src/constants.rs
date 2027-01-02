@@ -23,7 +23,7 @@ pub const EP_SUBWAY_TICKETS: &str = "/unionApp/interf/front/OL/OL83";
 
 pub const DEFAULT_STATS_API_BASE: &str = "https://www.relx5th.space";
 
-pub const DEFAULT_VERSION: &str = "2.0.1";
+pub const DEFAULT_VERSION: &str = "2.0.2";
 pub const CURRENT_VERSION: &str = match option_env!("AUTOTICKET_APP_VERSION") {
     Some(v) => v,
     None => DEFAULT_VERSION,

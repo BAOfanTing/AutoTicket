@@ -3,7 +3,7 @@ export const BASE_URL = 'https://app.hzgh.org.cn'
 export const CHANNEL = '02'
 export const APP_VER_NO = '3.1.7'
 // 小程序应用版本（与 manifest.json versionName 保持一致）
-export const APP_VERSION = '2.0.1'
+export const APP_VERSION = '2.0.2'
 
 export const ENDPOINTS = {
   captcha: '/unionApp/interf/front/U/U067',

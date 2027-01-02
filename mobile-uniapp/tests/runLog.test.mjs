@@ -276,7 +276,7 @@ test('正常任务生成完整 schema_version=1 运行日志 JSON 并自动落�
   const record = summary.runLogRecord
   assert.equal(record.schema_version, 1)
   assert.match(record.run_id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
-  assert.equal(record.app_version, '2.0.1')
+  assert.equal(record.app_version, '2.0.2')
   assert.equal(record.platform, 'miniapp')
   assert.ok(record.started_at.endsWith('Z'))
   assert.ok(record.finished_at.endsWith('Z'))
@@ -696,6 +696,7 @@ test('脱敏过滤手机号/login_name/user_id/ses_id/token/raw_response 并全�
   })
   const longMessage = `token=leak_value ${'x'.repeat(1200)}`
   session.recordEvent('info', 'shot', longMessage)
+  session.recordEvent('info', 'shot', '抢到票了！request_id=req-secret-id shot_index=1')
   session.recordEvent(
     'warn',
     'engine',
