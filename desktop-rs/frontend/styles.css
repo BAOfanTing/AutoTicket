@@ -1589,3 +1589,140 @@ html, body {
     font-weight: 700;
   }
 }
+
+/* 运行日志上传按钮与确认弹窗 */
+.log-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  white-space: nowrap;
+}
+
+.run-log-upload-btn {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 10px;
+  border: 1px solid #dadce0;
+  border-radius: 11px;
+  background: #ffffff;
+  color: #1a73e8;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 20px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.run-log-upload-btn:hover:not(:disabled) {
+  background: #e8f0fe;
+  border-color: #d2e3fc;
+}
+
+.run-log-upload-btn:disabled {
+  color: #9aa0a6;
+  background: #f1f3f4;
+  cursor: not-allowed;
+}
+
+.modal-run-log {
+  max-width: 560px;
+}
+
+.modal-run-log .modal-subtitle {
+  margin-bottom: 12px;
+}
+
+.run-log-summary {
+  border: 1px solid #dadce0;
+  border-radius: 10px;
+  background: #f8f9fa;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.run-log-summary-row {
+  display: flex;
+  gap: 8px;
+  line-height: 1.5;
+}
+
+.run-log-summary-label {
+  flex: 0 0 84px;
+  color: #5f6368;
+}
+
+.run-log-summary-value {
+  flex: 1;
+  min-width: 0;
+  color: #1f1f1f;
+  word-break: break-all;
+  user-select: text;
+}
+
+.run-log-privacy {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #e8f0fe;
+  color: #174ea6;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.run-log-privacy-title {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.run-log-privacy p {
+  margin: 0 0 4px;
+}
+
+.run-log-privacy p:last-child {
+  margin-bottom: 0;
+}
+
+.run-log-upload-status {
+  margin-top: 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  word-break: break-all;
+  user-select: text;
+}
+
+.run-log-upload-status.success {
+  color: #1e8e3e;
+}
+
+.run-log-upload-status.error {
+  color: #d93025;
+}
+
+.run-log-upload-status.info {
+  color: #5f6368;
+}
+
+@media (max-width: 767px) {
+  .log-title-row {
+    gap: 6px;
+  }
+
+  .log-title-row .run-log-upload-btn {
+    min-height: 26px;
+    height: 26px;
+    padding: 0 8px;
+    font-size: 11px;
+    line-height: 24px;
+  }
+
+  .modal-run-log {
+    max-width: 100%;
+  }
+
+  .run-log-summary-label {
+    flex-basis: 72px;
+  }
+}

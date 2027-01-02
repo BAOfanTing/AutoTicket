@@ -14,6 +14,13 @@
   let isDownloadingUpdate = false;
   let contextTargetIndex = null;
   let successBannerTimer = null;
+  let recentRunLogs = [];
+  let latestRunLog = null;
+  let runLogUploading = false;
+  let runLogUploadFailed = false;
+  let runLogUploadError = '';
+  let runLogUploadId = '';
+  let runLogModalOpen = false;
   const couponPickButtons = Array.from(document.querySelectorAll('.coupon-pick-card'));
   const waveModeButtons = Array.from(document.querySelectorAll('.wave-mode-btn'));
   let currentWaveMode = 'optimized';
@@ -46,6 +53,12 @@
     grabSuccessText: document.getElementById('grabSuccessText'),
     grabSuccessCloseBtn: document.getElementById('grabSuccessCloseBtn'),
     logPanel: document.getElementById('logPanel'),
+    uploadRunLogBtn: document.getElementById('uploadRunLogBtn'),
+    runLogUploadModal: document.getElementById('runLogUploadModal'),
+    runLogUploadSummary: document.getElementById('runLogUploadSummary'),
+    runLogUploadStatus: document.getElementById('runLogUploadStatus'),
+    runLogUploadCancelBtn: document.getElementById('runLogUploadCancelBtn'),
+    runLogUploadConfirmBtn: document.getElementById('runLogUploadConfirmBtn'),
     slotContextMenu: document.getElementById('slotContextMenu'),
     ctxDeleteProfileBtn: document.getElementById('ctxDeleteProfileBtn'),
     // Login modal
@@ -370,7 +383,299 @@
     el.qrCodeBtn.disabled = !loggedIn;
     el.mobileSubwayBtn.disabled = !loggedIn;
     el.mobileQrOpenBtn.disabled = !loggedIn;
+    refreshRunLogButton();
   }
+
+  // ==================== Run Log Upload ====================
+  function formatRunLogTime(value) {
+    if (!value) return '--';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  }
+
+  function formatRunLogCount(value) {
+    return value === null || value === undefined ? '--' : String(value);
+  }
+
+  function exchangeLabel(exchangeId) {
+    const map = { '9': '2元券', '10': '4元券', '11': '6元券' };
+    const key = String(exchangeId ?? '');
+    return map[key] ? `${map[key]} (${key})` : (key || '--');
+  }
+
+  function waveModeText(mode) {
+    const map = { standard: '标准', optimized: '优化' };
+    return map[String(mode)] ? `${map[String(mode)]} (${mode})` : (String(mode || '--'));
+  }
+
+  function platformText(platform) {
+    const map = { windows: 'Windows', android: 'Android', desktop: '桌面端' };
+    return map[String(platform)] || String(platform || '--');
+  }
+
+  function formatBreakerReason(reason) {
+    if (!reason) return '无';
+    const map = {
+      sold_out: '已售罄',
+      claim_limit_reached: '达到领取上限',
+      limit_reached: '达到兑换上限',
+      activity_ended: '活动已结束',
+      session_expired: '登录会话失效',
+      risk_controlled: '风控/限流',
+      success_target_reached: '达到目标成功数',
+    };
+    return map[reason] ? `${map[reason]} (${reason})` : String(reason);
+  }
+
+  function refreshRunLogButton() {
+    const btn = el.uploadRunLogBtn;
+    if (!btn) return;
+    const p = getActiveProfile();
+    const pid = p ? p.id : '';
+    const hasWorker = Boolean(pid && appState && appState.running_pids.includes(pid));
+    if (runLogUploading) {
+      btn.disabled = true;
+      btn.textContent = '正在上传...';
+      btn.title = '正在上传运行日志';
+      return;
+    }
+    if (!latestRunLog) {
+      btn.disabled = true;
+      btn.textContent = '暂无可上传日志';
+      btn.title = '完成一次抢券任务后可上传运行日志';
+      return;
+    }
+    if (latestRunLog.uploaded) {
+      btn.disabled = true;
+      btn.textContent = '已上传';
+      btn.title = latestRunLog.upload_id ? `upload_id: ${latestRunLog.upload_id}` : '本次运行日志已上传';
+      return;
+    }
+    if (hasWorker) {
+      btn.disabled = true;
+      btn.textContent = '任务运行中';
+      btn.title = '等待本次抢券任务完成后再上传';
+      return;
+    }
+    if (runLogUploadFailed) {
+      btn.disabled = false;
+      btn.textContent = '上传失败，重试';
+      btn.title = runLogUploadError || '点击重试上传';
+      return;
+    }
+    btn.disabled = false;
+    btn.textContent = '上传本次日志';
+    btn.title = '确认摘要后上传最近一次抢券运行日志';
+  }
+
+  async function loadRecentRunLogs() {
+    try {
+      const list = await invoke('get_recent_run_logs');
+      recentRunLogs = Array.isArray(list) ? list : [];
+      const next = recentRunLogs.length ? recentRunLogs[0] : null;
+      const previousId = latestRunLog ? latestRunLog.run_id : null;
+      latestRunLog = next;
+      if (!next || next.run_id !== previousId) {
+        if (!runLogUploading) {
+          runLogUploadFailed = false;
+          runLogUploadError = '';
+          runLogUploadId = '';
+        }
+      }
+      if (next && next.uploaded) {
+        runLogUploadId = next.upload_id || '';
+        runLogUploadFailed = false;
+        runLogUploadError = '';
+      }
+    } catch (_) {
+      // Keep previous state; button stays disabled if no record was loaded.
+    }
+    refreshRunLogButton();
+    if (runLogModalOpen) renderRunLogUploadModal();
+  }
+
+  function addRunLogSummaryRow(container, label, value) {
+    const row = document.createElement('div');
+    row.className = 'run-log-summary-row';
+    const labelEl = document.createElement('div');
+    labelEl.className = 'run-log-summary-label';
+    labelEl.textContent = label;
+    const valueEl = document.createElement('div');
+    valueEl.className = 'run-log-summary-value';
+    const text = value === null || value === undefined || value === '' ? '--' : String(value);
+    valueEl.textContent = text;
+    row.appendChild(labelEl);
+    row.appendChild(valueEl);
+    container.appendChild(row);
+  }
+
+  function setRunLogUploadStatus(text, kind) {
+    const statusEl = el.runLogUploadStatus;
+    if (!statusEl) return;
+    if (!text) {
+      statusEl.className = 'run-log-upload-status hidden';
+      statusEl.textContent = '';
+      return;
+    }
+    statusEl.className = `run-log-upload-status ${kind || 'info'}`;
+    statusEl.textContent = text;
+  }
+
+  function renderRunLogUploadStatus() {
+    if (runLogUploading) {
+      setRunLogUploadStatus('正在上传运行日志，请稍候...', 'info');
+      return;
+    }
+    if (runLogUploadFailed && runLogUploadError) {
+      setRunLogUploadStatus(`上传失败：${runLogUploadError}`, 'error');
+      return;
+    }
+    if (latestRunLog && latestRunLog.uploaded) {
+      const uploadId = latestRunLog.upload_id || runLogUploadId;
+      setRunLogUploadStatus(uploadId ? `上传成功，upload_id：${uploadId}` : '上传成功', 'success');
+      return;
+    }
+    setRunLogUploadStatus('', 'info');
+  }
+
+  function updateRunLogModalButtons() {
+    const confirmBtn = el.runLogUploadConfirmBtn;
+    const cancelBtn = el.runLogUploadCancelBtn;
+    if (!confirmBtn || !cancelBtn) return;
+    if (runLogUploading) {
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = '正在上传...';
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = '取消';
+      return;
+    }
+    cancelBtn.disabled = false;
+    if (latestRunLog && latestRunLog.uploaded) {
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = '已上传';
+      cancelBtn.textContent = '关闭';
+      return;
+    }
+    cancelBtn.textContent = '取消';
+    confirmBtn.disabled = !latestRunLog;
+    confirmBtn.textContent = runLogUploadFailed ? '重试上传' : '确认上传';
+  }
+
+  function renderRunLogUploadModal() {
+    const summaryEl = el.runLogUploadSummary;
+    if (!summaryEl) return;
+    summaryEl.innerHTML = '';
+    const record = latestRunLog;
+    if (record) {
+      addRunLogSummaryRow(
+        summaryEl,
+        '运行时间',
+        `${formatRunLogTime(record.started_at)} ~ ${formatRunLogTime(record.finished_at)}`
+      );
+      addRunLogSummaryRow(summaryEl, '目标时间', formatRunLogTime(record.target_server_time));
+      addRunLogSummaryRow(
+        summaryEl,
+        '版本/平台',
+        `v${record.app_version || '--'} · ${platformText(record.platform)}`
+      );
+      addRunLogSummaryRow(
+        summaryEl,
+        '配置',
+        `券类型 ${exchangeLabel(record.exchange_id)} · 次数 ${formatRunLogCount(record.run_count)} · 间隔 ${formatRunLogCount(record.interval_ms)}ms · 波次 ${waveModeText(record.wave_mode)}`
+      );
+      addRunLogSummaryRow(
+        summaryEl,
+        'Shots',
+        `排班 ${formatRunLogCount(record.planned_shots)} · 实发 ${formatRunLogCount(record.sent_shots)} · 取消 ${formatRunLogCount(record.cancelled_shots)}`
+      );
+      addRunLogSummaryRow(summaryEl, '成功数', formatRunLogCount(record.success_count));
+      addRunLogSummaryRow(summaryEl, '熔断原因', formatBreakerReason(record.breaker_reason));
+      addRunLogSummaryRow(
+        summaryEl,
+        '主动停止',
+        record.cancelled_by_caller === true ? '是' : record.cancelled_by_caller === false ? '否' : '--'
+      );
+      addRunLogSummaryRow(
+        summaryEl,
+        '记录内容',
+        `shots ${record.shots_count ?? 0} 条 · events ${record.events_count ?? 0} 条 · 校时源 ${record.clock_source || '--'}`
+      );
+      addRunLogSummaryRow(summaryEl, 'run_id', record.run_id);
+      addRunLogSummaryRow(
+        summaryEl,
+        '上传状态',
+        record.uploaded
+          ? `已上传${record.upload_id ? ` · ${record.upload_id}` : ''}`
+          : '未上传'
+      );
+    }
+    renderRunLogUploadStatus();
+    updateRunLogModalButtons();
+  }
+
+  function openRunLogUploadModal() {
+    if (!latestRunLog) return;
+    runLogModalOpen = true;
+    renderRunLogUploadModal();
+    el.runLogUploadModal.classList.remove('hidden');
+  }
+
+  function closeRunLogUploadModal() {
+    if (runLogUploading) return;
+    runLogModalOpen = false;
+    el.runLogUploadModal.classList.add('hidden');
+  }
+
+  async function confirmUploadRunLog() {
+    if (runLogUploading) return;
+    if (!latestRunLog || latestRunLog.uploaded) return;
+    const targetRunId = latestRunLog.run_id;
+    runLogUploading = true;
+    runLogUploadFailed = false;
+    runLogUploadError = '';
+    renderRunLogUploadModal();
+    refreshRunLogButton();
+    try {
+      const result = await invoke('upload_run_log', { runId: targetRunId });
+      runLogUploading = false;
+      runLogUploadId = result && result.upload_id ? result.upload_id : '';
+      const uploadedAt = (result && result.uploaded_at) || '';
+      if (latestRunLog && latestRunLog.run_id === targetRunId) {
+        latestRunLog = {
+          ...latestRunLog,
+          uploaded: true,
+          upload_id: runLogUploadId,
+          uploaded_at: uploadedAt,
+        };
+      }
+      recentRunLogs = recentRunLogs.map((item) =>
+        item.run_id === targetRunId
+          ? { ...item, uploaded: true, upload_id: runLogUploadId, uploaded_at: uploadedAt }
+          : item
+      );
+      runLogUploadFailed = false;
+      runLogUploadError = '';
+      renderRunLogUploadModal();
+      refreshRunLogButton();
+    } catch (err) {
+      runLogUploading = false;
+      runLogUploadFailed = true;
+      const message = err && err.message ? err.message : String(err);
+      runLogUploadError = message || '未知错误';
+      renderRunLogUploadModal();
+      refreshRunLogButton();
+    }
+  }
+
+  el.uploadRunLogBtn.addEventListener('click', () => {
+    if (runLogUploading) return;
+    if (!latestRunLog || latestRunLog.uploaded) return;
+    openRunLogUploadModal();
+  });
+  el.runLogUploadConfirmBtn.addEventListener('click', confirmUploadRunLog);
+  el.runLogUploadCancelBtn.addEventListener('click', closeRunLogUploadModal);
 
   function applyState(nextState, syncForm = true, resetRunTime = false) {
     appState = nextState;
@@ -972,6 +1277,10 @@
       el.stat11.textContent = String(bt['11'] ?? 0);
     });
 
+    await listen('run-log-updated', () => {
+      loadRecentRunLogs();
+    });
+
     await listen('update-checked', async (event) => {
       const res = event.payload;
       el.checkUpdateBtn.disabled = false;
@@ -1052,6 +1361,8 @@
 
     const initial = await invoke('get_initial_state');
     applyState(initial, true, true);
+
+    await loadRecentRunLogs();
 
     const active = getActiveProfile();
     if (isProfileLoggedIn(active)) {

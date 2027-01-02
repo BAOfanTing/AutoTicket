@@ -10,6 +10,13 @@ use crate::api::now_ms;
 const PATH_ONLINE: &str = "/api/v1/online";
 const PATH_GRAB: &str = "/api/v1/grab";
 const PATH_STATS: &str = "/api/v1/stats";
+const PATH_RUN_LOGS: &str = "/api/v1/run-logs";
+
+/// Per-request timeout for run-log uploads (payloads can be much larger than
+/// the tiny online/grab reports).
+const UPLOAD_TIMEOUT_SECS: u64 = 8;
+/// At most 3 retries (4 total attempts), only for explicit transient errors.
+const UPLOAD_RETRY_DELAYS_MS: &[u64] = &[500, 1_000, 2_000];
 
 /// Anonymous platform tag sent with stats reports. Android APK builds use
 /// "android"; desktop exe builds use "desktop". Never contains identity data.
@@ -273,9 +280,301 @@ pub async fn fetch_stats(client: &Client, api_base: &str) -> Option<StatsSnapsho
     })
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RunLogUploadErrorKind {
+    /// Statistics service base URL is empty.
+    Config,
+    /// Transport/connect error.
+    Network,
+    /// Request timeout.
+    Timeout,
+    /// HTTP 5xx/429 or malformed server response.
+    Server,
+    /// HTTP 4xx or non-zero business code.
+    Business,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RunLogUploadError {
+    pub kind: RunLogUploadErrorKind,
+    pub message: String,
+    pub retryable: bool,
+    pub http_status: Option<u16>,
+    pub business_code: Option<i64>,
+}
+
+impl RunLogUploadError {
+    fn new(
+        kind: RunLogUploadErrorKind,
+        message: impl Into<String>,
+        retryable: bool,
+        http_status: Option<u16>,
+        business_code: Option<i64>,
+    ) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            retryable,
+            http_status,
+            business_code,
+        }
+    }
+}
+
+impl std::fmt::Display for RunLogUploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for RunLogUploadError {}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UploadRunLogResponse {
+    pub upload_id: String,
+    pub run_id: String,
+    pub uploaded_at: String,
+}
+
+/// Uploads one sanitized run-log JSON document to `POST /api/v1/run-logs`.
+///
+/// * The same `run_id` is reused for every retry, so the server can dedupe
+///   idempotently.
+/// * Only explicit transient errors (network, timeout, HTTP 429/5xx) are
+///   retried, with at most 3 retries (4 total attempts).
+/// * `api_base` empty returns a clear `Config` error and never panics.
+pub async fn upload_run_log(
+    client: &Client,
+    api_base: &str,
+    payload: &Value,
+) -> Result<UploadRunLogResponse, RunLogUploadError> {
+    upload_run_log_with(
+        client,
+        api_base,
+        payload,
+        Duration::from_secs(UPLOAD_TIMEOUT_SECS),
+        UPLOAD_RETRY_DELAYS_MS,
+    )
+    .await
+}
+
+async fn upload_run_log_with(
+    client: &Client,
+    api_base: &str,
+    payload: &Value,
+    timeout: Duration,
+    retry_delays_ms: &[u64],
+) -> Result<UploadRunLogResponse, RunLogUploadError> {
+    let base = api_base.trim();
+    if base.is_empty() {
+        return Err(RunLogUploadError::new(
+            RunLogUploadErrorKind::Config,
+            "未配置统计服务地址，无法上传运行日志",
+            false,
+            None,
+            None,
+        ));
+    }
+    let url = build_url(base, PATH_RUN_LOGS);
+    let max_attempts = 1 + retry_delays_ms.len();
+    let mut last_error: Option<RunLogUploadError> = None;
+
+    for attempt in 0..max_attempts {
+        if attempt > 0 {
+            let delay = retry_delays_ms.get(attempt - 1).copied().unwrap_or(0);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+        }
+        match upload_run_log_once(client, &url, payload, timeout).await {
+            Ok(response) => return Ok(response),
+            Err(error) => {
+                let can_retry = error.retryable && attempt + 1 < max_attempts;
+                last_error = Some(error);
+                if !can_retry {
+                    break;
+                }
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| {
+        RunLogUploadError::new(
+            RunLogUploadErrorKind::Network,
+            "上传运行日志失败",
+            false,
+            None,
+            None,
+        )
+    }))
+}
+
+async fn upload_run_log_once(
+    client: &Client,
+    url: &str,
+    payload: &Value,
+    timeout: Duration,
+) -> Result<UploadRunLogResponse, RunLogUploadError> {
+    let response = match client
+        .post(url)
+        .timeout(timeout)
+        .json(payload)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            if error.is_timeout() {
+                return Err(RunLogUploadError::new(
+                    RunLogUploadErrorKind::Timeout,
+                    format!("上传超时: {error}"),
+                    true,
+                    None,
+                    None,
+                ));
+            }
+            return Err(RunLogUploadError::new(
+                RunLogUploadErrorKind::Network,
+                format!("网络错误: {error}"),
+                true,
+                None,
+                None,
+            ));
+        }
+    };
+
+    let status = response.status();
+    let status_code = status.as_u16();
+    let body_text = match response.text().await {
+        Ok(text) => text,
+        Err(error) => {
+            if error.is_timeout() {
+                return Err(RunLogUploadError::new(
+                    RunLogUploadErrorKind::Timeout,
+                    format!("读取上传响应超时: {error}"),
+                    true,
+                    Some(status_code),
+                    None,
+                ));
+            }
+            return Err(RunLogUploadError::new(
+                RunLogUploadErrorKind::Network,
+                format!("读取上传响应失败: {error}"),
+                true,
+                Some(status_code),
+                None,
+            ));
+        }
+    };
+    let body: Option<Value> = serde_json::from_str(&body_text).ok();
+    let server_message = body
+        .as_ref()
+        .and_then(|value| value.get("message").or_else(|| value.get("msg")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|msg| !msg.is_empty())
+        .map(str::to_string);
+
+    if !status.is_success() {
+        let retryable = status_code == 429 || status.is_server_error();
+        let kind = if retryable {
+            RunLogUploadErrorKind::Server
+        } else {
+            RunLogUploadErrorKind::Business
+        };
+        let label = if retryable {
+            "服务器错误"
+        } else {
+            "请求被服务端拒绝"
+        };
+        let message = match server_message {
+            Some(detail) => format!("{label} (HTTP {status_code}): {detail}"),
+            None => format!("{label} (HTTP {status_code})"),
+        };
+        return Err(RunLogUploadError::new(
+            kind,
+            message,
+            retryable,
+            Some(status_code),
+            None,
+        ));
+    }
+
+    let Some(body) = body else {
+        return Err(RunLogUploadError::new(
+            RunLogUploadErrorKind::Server,
+            "服务器响应不是合法 JSON",
+            false,
+            Some(status_code),
+            None,
+        ));
+    };
+
+    match body.get("code").and_then(Value::as_i64) {
+        Some(0) => {}
+        Some(code) => {
+            let message = match server_message {
+                Some(detail) => format!("业务错误 (code={code}): {detail}"),
+                None => format!("业务错误 (code={code})"),
+            };
+            return Err(RunLogUploadError::new(
+                RunLogUploadErrorKind::Business,
+                message,
+                false,
+                Some(status_code),
+                Some(code),
+            ));
+        }
+        None => {
+            return Err(RunLogUploadError::new(
+                RunLogUploadErrorKind::Server,
+                "服务器响应缺少业务 code",
+                false,
+                Some(status_code),
+                None,
+            ));
+        }
+    }
+
+    let data = body.get("data");
+    let upload_id = data
+        .and_then(|value| value.get("upload_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if upload_id.is_empty() {
+        return Err(RunLogUploadError::new(
+            RunLogUploadErrorKind::Server,
+            "服务器响应缺少 upload_id",
+            false,
+            Some(status_code),
+            None,
+        ));
+    }
+    let run_id = data
+        .and_then(|value| value.get("run_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let uploaded_at = data
+        .and_then(|value| value.get("uploaded_at"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    Ok(UploadRunLogResponse {
+        upload_id,
+        run_id,
+        uploaded_at,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn test_scoped_client_id() {
@@ -373,5 +672,328 @@ mod tests {
         assert_eq!(legacy["client_id"], "base");
         assert!(legacy.get("wave_mode").is_none());
         assert!(legacy.get("rtt_ms").is_none());
+    }
+
+    type UploadHandler = Arc<
+        dyn Fn(usize, &Value) -> (u16, Value, Duration) + Send + Sync,
+    >;
+
+    struct UploadMock {
+        base_url: String,
+        requests: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        stop: tokio_util::sync::CancellationToken,
+    }
+
+    impl Drop for UploadMock {
+        fn drop(&mut self) {
+            self.stop.cancel();
+        }
+    }
+
+    async fn start_upload_mock<F>(handler: F) -> UploadMock
+    where
+        F: Fn(usize, &Value) -> (u16, Value, Duration) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests_clone = requests.clone();
+        let handler: UploadHandler = Arc::new(handler);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let stop_loop = stop.clone();
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = stop_loop.cancelled() => break,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((mut stream, _)) = accepted else {
+                    continue;
+                };
+                let handler = handler.clone();
+                let requests = requests_clone.clone();
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut header_end = None;
+                    while header_end.is_none() {
+                        let mut chunk = [0_u8; 4096];
+                        let Ok(read) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..read]);
+                        header_end = buffer
+                            .windows(4)
+                            .position(|window| window == b"\r\n\r\n");
+                    }
+                    let header_end = header_end.unwrap();
+                    let header_text = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+                    let mut lines = header_text.split("\r\n");
+                    let path = lines
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let mut content_length = 0_usize;
+                    for line in lines {
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                content_length = value.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let body_start = header_end + 4;
+                    while buffer.len() < body_start + content_length {
+                        let mut chunk = [0_u8; 4096];
+                        let Ok(read) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            break;
+                        }
+                        buffer.extend_from_slice(&chunk[..read]);
+                    }
+                    let body_end = (body_start + content_length).min(buffer.len());
+                    let payload: Value =
+                        serde_json::from_slice(&buffer[body_start..body_end]).unwrap_or(Value::Null);
+                    if let Ok(mut log) = requests.lock() {
+                        log.push((path, payload.clone()));
+                    }
+                    let index = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let (status, reply, delay) = handler(index, &payload);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let body = serde_json::to_vec(&reply).unwrap_or_default();
+                    let header = format!(
+                        "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        status,
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        UploadMock {
+            base_url: format!("http://{address}"),
+            requests,
+            stop,
+        }
+    }
+
+    fn sample_run_log_payload() -> Value {
+        json!({
+            "schema_version": 1,
+            "run_id": "11111111-2222-4333-8444-555555555555",
+            "app_version": "2.0.1",
+            "platform": "windows",
+            "client_id": "abcdef1234567890abcdef1234567890",
+        })
+    }
+
+    #[tokio::test]
+    async fn test_upload_run_log_empty_base_url_returns_clear_config_error() {
+        let client = build_stats_client();
+        let err = upload_run_log(&client, "   ", &sample_run_log_payload())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, RunLogUploadErrorKind::Config);
+        assert!(!err.retryable);
+        assert!(err.message.contains("未配置统计服务地址"));
+    }
+
+    #[tokio::test]
+    async fn test_upload_run_log_success_parses_upload_id() {
+        let mock = start_upload_mock(|_index, payload| {
+            let run_id = payload["run_id"].as_str().unwrap_or("").to_string();
+            (
+                200,
+                json!({
+                    "code": 0,
+                    "message": "success",
+                    "data": {
+                        "upload_id": "ul-abc123",
+                        "run_id": run_id,
+                        "uploaded_at": "2027-01-02T04:00:00.000Z"
+                    }
+                }),
+                Duration::ZERO,
+            )
+        })
+        .await;
+        let client = build_stats_client();
+        let resp = upload_run_log(&client, &mock.base_url, &sample_run_log_payload())
+            .await
+            .unwrap();
+        assert_eq!(resp.upload_id, "ul-abc123");
+        assert_eq!(resp.run_id, "11111111-2222-4333-8444-555555555555");
+        assert_eq!(resp.uploaded_at, "2027-01-02T04:00:00.000Z");
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "/api/v1/run-logs");
+        assert_eq!(
+            requests[0].1["run_id"],
+            "11111111-2222-4333-8444-555555555555"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_upload_run_log_business_error_is_not_retried() {
+        let mock = start_upload_mock(|_index, _payload| {
+            (
+                200,
+                json!({"code": 1001, "message": "run_id duplicated", "data": null}),
+                Duration::ZERO,
+            )
+        })
+        .await;
+        let client = build_stats_client();
+        let err = upload_run_log_with(
+            &client,
+            &mock.base_url,
+            &sample_run_log_payload(),
+            Duration::from_secs(3),
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, RunLogUploadErrorKind::Business);
+        assert_eq!(err.business_code, Some(1001));
+        assert!(!err.retryable);
+        assert!(err.message.contains("run_id duplicated"));
+        assert_eq!(mock.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_upload_run_log_retries_transient_errors_only() {
+        let mock = start_upload_mock(|index, payload| {
+            if index == 1 {
+                (
+                    503,
+                    json!({"code": 503, "message": "temporarily unavailable"}),
+                    Duration::ZERO,
+                )
+            } else {
+                (
+                    200,
+                    json!({
+                        "code": 0,
+                        "message": "success",
+                        "data": {
+                            "upload_id": "ul-retry-ok",
+                            "run_id": payload["run_id"],
+                            "uploaded_at": "2027-01-02T04:00:00.000Z"
+                        }
+                    }),
+                    Duration::ZERO,
+                )
+            }
+        })
+        .await;
+        let client = build_stats_client();
+        let resp = upload_run_log_with(
+            &client,
+            &mock.base_url,
+            &sample_run_log_payload(),
+            Duration::from_secs(3),
+            &[0, 0, 0],
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.upload_id, "ul-retry-ok");
+        assert_eq!(mock.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_upload_run_log_server_error_max_three_retries_then_fail() {
+        let mock = start_upload_mock(|_index, _payload| {
+            (
+                500,
+                json!({"code": 500, "message": "server error"}),
+                Duration::ZERO,
+            )
+        })
+        .await;
+        let client = build_stats_client();
+        let err = upload_run_log_with(
+            &client,
+            &mock.base_url,
+            &sample_run_log_payload(),
+            Duration::from_secs(3),
+            &[0, 0, 0],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, RunLogUploadErrorKind::Server);
+        assert!(err.retryable);
+        assert_eq!(err.http_status, Some(500));
+        // 1 initial attempt + 3 retries = 4 requests, all with the same run_id.
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        for (_, payload) in requests.iter() {
+            assert_eq!(
+                payload["run_id"],
+                "11111111-2222-4333-8444-555555555555"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_upload_run_log_http_400_is_business_error_without_retry() {
+        let mock = start_upload_mock(|_index, _payload| {
+            (
+                400,
+                json!({"code": 400, "message": "invalid run_id"}),
+                Duration::ZERO,
+            )
+        })
+        .await;
+        let client = build_stats_client();
+        let err = upload_run_log_with(
+            &client,
+            &mock.base_url,
+            &sample_run_log_payload(),
+            Duration::from_secs(3),
+            &[0, 0, 0],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, RunLogUploadErrorKind::Business);
+        assert!(!err.retryable);
+        assert_eq!(err.http_status, Some(400));
+        assert_eq!(mock.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_upload_run_log_timeout_is_classified_as_timeout() {
+        let mock = start_upload_mock(|_index, _payload| {
+            (
+                200,
+                json!({"code": 0, "message": "success", "data": {}}),
+                Duration::from_millis(400),
+            )
+        })
+        .await;
+        let client = build_stats_client();
+        let err = upload_run_log_with(
+            &client,
+            &mock.base_url,
+            &sample_run_log_payload(),
+            Duration::from_millis(120),
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, RunLogUploadErrorKind::Timeout);
+        assert!(err.retryable);
+        assert!(err.message.contains("超时"));
     }
 }

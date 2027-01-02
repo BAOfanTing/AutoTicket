@@ -3,6 +3,7 @@ pub mod config;
 pub mod constants;
 pub mod crypto;
 pub mod engine;
+pub mod run_log;
 pub mod stats;
 pub mod updater;
 pub mod workers;
@@ -681,6 +682,43 @@ async fn stop_exchange(
 }
 
 #[tauri::command]
+async fn get_recent_run_logs(
+    limit: Option<usize>,
+) -> Result<Vec<run_log::RunLogSummaryView>, String> {
+    let limit = limit
+        .unwrap_or(run_log::MAX_RUN_LOGS)
+        .clamp(1, run_log::MAX_RUN_LOGS);
+    Ok(run_log::list_recent_summaries(limit))
+}
+
+#[tauri::command]
+async fn upload_run_log(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    run_id: String,
+) -> Result<run_log::RunLogUploadResult, String> {
+    let (api_base, base_client_id) = {
+        let cfg = state.config.read().await;
+        (cfg.stats_api_base.clone(), cfg.client_id.clone())
+    };
+    let result = run_log::upload_saved_run_log(
+        &state.stats_client,
+        &api_base,
+        &base_client_id,
+        &run_id,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    if let Some(summary) = run_log::list_recent_summaries(run_log::MAX_RUN_LOGS)
+        .into_iter()
+        .find(|summary| summary.run_id == result.run_id)
+    {
+        let _ = app.emit("run-log-updated", summary);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
 async fn run_daily_task(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -1303,6 +1341,8 @@ pub fn run() {
             logout_profile,
             start_exchange,
             stop_exchange,
+            get_recent_run_logs,
+            upload_run_log,
             run_daily_task,
             load_qr_code,
             load_subway_tickets,

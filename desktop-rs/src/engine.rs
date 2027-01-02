@@ -22,7 +22,7 @@ use reqwest::header::{
 use reqwest::Client;
 use rsa::pkcs1v15::SigningKey;
 use rsa::{RsaPrivateKey, RsaPublicKey};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::Sha256;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -216,7 +216,7 @@ impl EngineConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalReason {
     SoldOut,
@@ -228,7 +228,7 @@ pub enum TerminalReason {
     SuccessTargetReached,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ShotOutcome {
     Success,
@@ -277,6 +277,8 @@ pub struct GrabSuccessEvent {
 pub struct EngineLog {
     pub account_id: String,
     pub level: String,
+    /// Structured stage tag for run-log events (clock_sync / prewarm / prepare / shot / engine).
+    pub stage: String,
     pub message: String,
 }
 
@@ -293,6 +295,17 @@ pub enum EngineEvent {
     Log(EngineLog),
 }
 
+/// Structured clock telemetry from the real time-sync result (never parsed
+/// from log strings). Fields are `None` when no calibration was available.
+#[derive(Clone, Debug, Serialize)]
+pub struct RunClockInfo {
+    pub source: Option<ClockSource>,
+    pub offset_ms: Option<f64>,
+    pub min_rtt_ms: Option<f64>,
+    pub confidence_ms: Option<f64>,
+    pub probe_success_count: Option<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub struct RunSummary {
     pub planned_shots: usize,
@@ -301,6 +314,9 @@ pub struct RunSummary {
     pub success_count: usize,
     pub breaker_reason: Option<TerminalReason>,
     pub cancelled_by_caller: bool,
+    pub clock: Option<RunClockInfo>,
+    pub prewarm_success: Option<bool>,
+    pub prewarm_error: Option<String>,
 }
 
 struct CircuitBreaker {
@@ -547,6 +563,10 @@ impl GrabEngine {
         let token = shared.breaker.token.clone();
         let config = &shared.config;
         let probe = HttpTimeProbe::new(shared);
+        let mut run_clock: Option<RunClockInfo>;
+        let mut probe_success_count: usize;
+        let mut prewarm_success: Option<bool> = None;
+        let mut prewarm_error: Option<String> = None;
         let approximate_target = approximate_instant_for_unix_ms(target_server_ms);
         let mut main_start = approximate_target
             .checked_sub(Duration::from_millis(
@@ -561,9 +581,10 @@ impl GrabEngine {
                         config.timeline.main_sync_start_before_ms,
                     ))
                     .unwrap_or(coarse_target);
-                emit_log(
+                emit_log_stage(
                     &events,
                     &shared.account_id,
+                    "clock_sync",
                     "info",
                     &format!(
                         "启动粗校准完成 offset={:+.1}ms source={:?}，已校正主校准等待时刻",
@@ -574,9 +595,10 @@ impl GrabEngine {
             }
         }
 
-        emit_log(
+        emit_log_stage(
             &events,
             &shared.account_id,
+            "timeline",
             "info",
             &format!(
                 "等待进入主校准窗口（预计于 {} 开始）",
@@ -587,16 +609,23 @@ impl GrabEngine {
             return Ok(empty_summary(shared, true));
         }
 
-        emit_log(
+        emit_log_stage(
             &events,
             &shared.account_id,
+            "clock_sync",
             "info",
             "开始主校准采样：优先毫秒时间戳，其次跨秒边沿探测/min-RTT 滤波",
         );
         let main = calibrate_main(&probe, &config.time_sync, &token).await;
-        emit_log(
+        probe_success_count = main.diagnostics.successful_samples;
+        run_clock = Some(clock_info_from_calibration(
+            &main.calibration,
+            Some(probe_success_count),
+        ));
+        emit_log_stage(
             &events,
             &shared.account_id,
+            "clock_sync",
             if main.calibration.source() == ClockSource::LocalFallback {
                 "warn"
             } else {
@@ -615,9 +644,10 @@ impl GrabEngine {
         );
         if config.time_sync.enable_edge_probing {
             if let Some(boundary_server_ms) = main.diagnostics.edge_boundary_server_ms {
-                emit_log(
+                emit_log_stage(
                     &events,
                     &shared.account_id,
+                    "clock_sync",
                     "info",
                     &format!(
                         "边沿探测完成：采样 {} 次，有效样本 {} 个，捕捉到 HTTP Date 秒跳变边沿 server_ms={}（UTC秒边界），采样间隔 {:.1}ms，时间分辨率不确定度 ±{:.1}ms",
@@ -630,9 +660,10 @@ impl GrabEngine {
                 );
             }
             if let Some(reason) = main.diagnostics.edge_degradation_reason.as_deref() {
-                emit_log(
+                emit_log_stage(
                     &events,
                     &shared.account_id,
+                    "clock_sync",
                     "warn",
                     &format!(
                         "边沿探测降级：{}（探测采样 {} 次，有效样本 {} 个）",
@@ -643,17 +674,19 @@ impl GrabEngine {
                 );
             }
         } else {
-            emit_log(
+            emit_log_stage(
                 &events,
                 &shared.account_id,
+                "clock_sync",
                 "info",
                 "跨秒边沿探测已关闭（enable_edge_probing=false），使用低频 min-RTT 滤波",
             );
         }
         if main.calibration.source() == ClockSource::LocalFallback {
-            emit_log(
+            emit_log_stage(
                 &events,
                 &shared.account_id,
+                "clock_sync",
                 "error",
                 "所有服务器对时请求均失败，已显著降级为本地系统时钟",
             );
@@ -667,16 +700,29 @@ impl GrabEngine {
             ))
             .unwrap_or(target_instant);
         if !wait_until_coarse(review_at, &token).await {
-            return Ok(empty_summary(shared, true));
+            return Ok(attach_run_meta(
+                empty_summary(shared, true),
+                &run_clock,
+                prewarm_success,
+                &prewarm_error,
+            ));
         }
         let review = review_clock(&clock, &probe, &config.time_sync, &token).await;
-        emit_log(
+        emit_log_stage(
             &events,
             &shared.account_id,
+            "clock_sync",
             if review.updated { "info" } else { "warn" },
             &format!("临近复核：{}", review.reason),
         );
+        if review.observed_rtt_ms.is_some() {
+            probe_success_count = probe_success_count.saturating_add(1);
+        }
         clock = review.calibration;
+        run_clock = Some(clock_info_from_calibration(
+            &clock,
+            Some(probe_success_count),
+        ));
         target_instant = clock.target_instant(target_server_ms);
 
         let prewarm_at = target_instant
@@ -685,16 +731,27 @@ impl GrabEngine {
             ))
             .unwrap_or(target_instant);
         if !wait_until_coarse(prewarm_at, &token).await {
-            return Ok(empty_summary(shared, true));
+            return Ok(attach_run_meta(
+                empty_summary(shared, true),
+                &run_clock,
+                prewarm_success,
+                &prewarm_error,
+            ));
         }
         match warm_connection(shared, &probe).await {
-            PrewarmResult::Valid => emit_log(
-                &events,
-                &shared.account_id,
-                "info",
-                "长连接预热完成，ses_id 校验有效",
-            ),
+            PrewarmResult::Valid => {
+                prewarm_success = Some(true);
+                emit_log_stage(
+                    &events,
+                    &shared.account_id,
+                    "prewarm",
+                    "info",
+                    "长连接预热完成，ses_id 校验有效",
+                );
+            }
             PrewarmResult::SessionExpired => {
+                prewarm_success = Some(false);
+                prewarm_error = Some("预热校验发现 ses_id 已失效".to_string());
                 let tripped = shared.breaker.trip(TerminalReason::SessionExpired);
                 if tripped {
                     emit_circuit_open(
@@ -704,26 +761,42 @@ impl GrabEngine {
                         "预热校验发现 ses_id 已失效",
                     );
                 }
-                return Ok(empty_summary(shared, false));
+                return Ok(attach_run_meta(
+                    empty_summary(shared, false),
+                    &run_clock,
+                    prewarm_success,
+                    &prewarm_error,
+                ));
             }
-            PrewarmResult::Unavailable(reason) => emit_log(
-                &events,
-                &shared.account_id,
-                "warn",
-                &format!("连接预热/会话复核暂不可用，继续等待目标时刻: {reason}"),
-            ),
+            PrewarmResult::Unavailable(reason) => {
+                prewarm_success = Some(false);
+                prewarm_error = Some(reason.clone());
+                emit_log_stage(
+                    &events,
+                    &shared.account_id,
+                    "prewarm",
+                    "warn",
+                    &format!("连接预热/会话复核暂不可用，继续等待目标时刻: {reason}"),
+                );
+            }
         }
 
         let prepare_at = target_instant
             .checked_sub(Duration::from_millis(config.timeline.prepare_before_ms))
             .unwrap_or(target_instant);
         if !wait_until_coarse(prepare_at, &token).await {
-            return Ok(empty_summary(shared, true));
+            return Ok(attach_run_meta(
+                empty_summary(shared, true),
+                &run_clock,
+                prewarm_success,
+                &prewarm_error,
+            ));
         }
         let prepared = self.prepare_shots(config.safe().run_count)?;
-        emit_log(
+        emit_log_stage(
             &events,
             &shared.account_id,
+            "prepare",
             "info",
             &format!(
                 "已提前完成 {} 个请求的 RSA 预解析、3DES 加密与静态签名串组装",
@@ -731,7 +804,7 @@ impl GrabEngine {
             ),
         );
 
-        Ok(self
+        let mut summary = self
             .execute_prepared_schedule(
                 &clock,
                 target_instant,
@@ -739,7 +812,11 @@ impl GrabEngine {
                 &prepared,
                 events.as_ref(),
             )
-            .await)
+            .await;
+        summary.clock = run_clock;
+        summary.prewarm_success = prewarm_success;
+        summary.prewarm_error = prewarm_error;
+        Ok(summary)
     }
 
     /// Executes only the prepared launch schedule with an existing monotonic
@@ -754,7 +831,7 @@ impl GrabEngine {
         events: Option<mpsc::UnboundedSender<EngineEvent>>,
     ) -> Result<RunSummary, String> {
         let prepared = self.prepare_shots(self.shared.config.safe().run_count)?;
-        Ok(self
+        let mut summary = self
             .execute_prepared_schedule(
                 clock,
                 target_instant,
@@ -762,7 +839,9 @@ impl GrabEngine {
                 &prepared,
                 events.as_ref(),
             )
-            .await)
+            .await;
+        summary.clock = Some(clock_info_from_calibration(clock, None));
+        Ok(summary)
     }
 
     async fn execute_prepared_schedule(
@@ -841,9 +920,10 @@ impl GrabEngine {
                 let permit = match semaphore.clone().try_acquire_owned() {
                     Ok(permit) => permit,
                     Err(_) => {
-                        emit_log(
+                        emit_log_stage(
                             &events,
                             &shared.account_id,
+                            "shot",
                             "warn",
                             &format!(
                                 "第 {} 枪达到并发上限 {}，进入非阻塞排班等待",
@@ -950,9 +1030,10 @@ impl GrabEngine {
         if timed_out {
             let aborted = tasks.len();
             if aborted > 0 {
-                emit_log(
+                emit_log_stage(
                     &event_sender,
                     &shared.account_id,
+                    "engine",
                     "warn",
                     &format!(
                         "熔断/取消后宽限期 {}ms 已到，cancelled_in_flight={}，已 abort 剩余在途请求并结束本次运行",
@@ -972,6 +1053,9 @@ impl GrabEngine {
             breaker_reason: shared.breaker.reason(),
             cancelled_by_caller: shared.breaker.token.is_cancelled()
                 && shared.breaker.reason().is_none(),
+            clock: None,
+            prewarm_success: None,
+            prewarm_error: None,
         }
     }
 }
@@ -1099,9 +1183,10 @@ impl Shared {
                 diagnostic.outcome = ShotOutcome::NetworkError;
                 diagnostic.error = Some(error.to_string());
                 emit_shot(events, &diagnostic);
-                emit_log(
+                emit_log_stage(
                     events,
                     &self.account_id,
+                    "shot",
                     "warn",
                     &format!(
                         "第 {} 枪网络失败 request_id={} error={}",
@@ -1241,9 +1326,10 @@ impl Shared {
         }
 
         emit_shot(events, &diagnostic);
-        emit_log(
+        emit_log_stage(
             events,
             &self.account_id,
+            "shot",
             if parsed.outcome == BusinessOutcome::Success {
                 "info"
             } else {
@@ -1660,9 +1746,10 @@ fn emit_shot(events: &Option<mpsc::UnboundedSender<EngineEvent>>, diagnostic: &S
     }
 }
 
-fn emit_log(
+fn emit_log_stage(
     events: &Option<mpsc::UnboundedSender<EngineEvent>>,
     account_id: &str,
+    stage: &str,
     level: &str,
     message: &str,
 ) {
@@ -1670,6 +1757,7 @@ fn emit_log(
         let _ = sender.send(EngineEvent::Log(EngineLog {
             account_id: account_id.to_string(),
             level: level.to_string(),
+            stage: stage.to_string(),
             message: message.to_string(),
         }));
     }
@@ -1698,7 +1786,51 @@ fn empty_summary(shared: &Shared, cancelled_by_caller: bool) -> RunSummary {
         success_count: 0,
         breaker_reason: shared.breaker.reason(),
         cancelled_by_caller,
+        clock: None,
+        prewarm_success: None,
+        prewarm_error: None,
     }
+}
+
+/// Converts a real `ClockCalibration` into structured run-log telemetry.
+/// Unknown / non-finite values stay `None` instead of fake zeroes.
+fn clock_info_from_calibration(
+    clock: &ClockCalibration,
+    probe_success_count: Option<usize>,
+) -> RunClockInfo {
+    let fallback = clock.source() == ClockSource::LocalFallback;
+    let confidence = clock.confidence_ms();
+    RunClockInfo {
+        source: Some(clock.source()),
+        offset_ms: if fallback {
+            None
+        } else {
+            Some(clock.offset_ms())
+        },
+        min_rtt_ms: if fallback {
+            None
+        } else {
+            Some(clock.min_rtt_ms())
+        },
+        confidence_ms: if confidence.is_finite() {
+            Some(confidence)
+        } else {
+            None
+        },
+        probe_success_count,
+    }
+}
+
+fn attach_run_meta(
+    mut summary: RunSummary,
+    clock: &Option<RunClockInfo>,
+    prewarm_success: Option<bool>,
+    prewarm_error: &Option<String>,
+) -> RunSummary {
+    summary.clock = clock.clone();
+    summary.prewarm_success = prewarm_success;
+    summary.prewarm_error = prewarm_error.clone();
+    summary
 }
 
 fn new_request_id() -> String {

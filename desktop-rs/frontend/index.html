@@ -114,7 +114,10 @@
 
     <!-- 运行日志区 -->
     <section class="card group-box log-group" data-mobile-view="logs">
-      <div class="group-title">运行日志</div>
+      <div class="group-title log-title-row">
+        <span>运行日志</span>
+        <button id="uploadRunLogBtn" class="run-log-upload-btn" type="button" disabled title="上传最近一次抢券运行日志">暂无可上传日志</button>
+      </div>
       <div id="logPanel" class="log-panel" aria-live="polite"></div>
     </section>
   </div>
@@ -238,6 +241,25 @@
           <button id="updateLaterBtn" class="btn-modal-ghost" type="button">暂不更新</button>
           <button id="updateActionBtn" class="btn-modal-primary" type="button">立即更新</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 运行日志上传确认弹窗 -->
+  <div id="runLogUploadModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-run-log">
+      <h2 class="modal-title">上传运行日志</h2>
+      <p class="modal-subtitle">请确认本次记录摘要与上传内容说明，确认后才会发送到统计服务</p>
+      <div id="runLogUploadSummary" class="run-log-summary"></div>
+      <div class="run-log-privacy">
+        <div class="run-log-privacy-title">上传内容与隐私说明</div>
+        <p>仅上传本次抢券任务的结构化诊断数据：配置、真实校时结果、连接预热结果、运行摘要、每枪诊断（射次/时间/耗时/业务码/结果）与阶段事件日志。</p>
+        <p>不会上传手机号、真实姓名、login_name、user_id、ses_id、密码、短信验证码、token、完整认证报文、raw_response、RSA 私钥/签名/会话密钥或任何账号标识；仅附带匿名设备 client_id。事件与错误文本上传前会脱敏并限制长度。</p>
+      </div>
+      <div id="runLogUploadStatus" class="run-log-upload-status hidden"></div>
+      <div class="modal-actions-right">
+        <button id="runLogUploadCancelBtn" class="btn-modal-ghost" type="button">取消</button>
+        <button id="runLogUploadConfirmBtn" class="btn-modal-primary" type="button">确认上传</button>
       </div>
     </div>
   </div>

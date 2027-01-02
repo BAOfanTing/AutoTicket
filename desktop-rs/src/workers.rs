@@ -1,4 +1,4 @@
-use chrono::{Local, NaiveDateTime};
+use chrono::{Local, NaiveDateTime, SecondsFormat, TimeZone};
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
@@ -20,6 +20,7 @@ use crate::engine::{
     AccountCredentials, EngineConfig, EngineEndpoints, EngineEvent, GrabEngine, WaveMode,
     DEFAULT_MIN_INTERVAL_MS, MAX_RUN_COUNT,
 };
+use crate::run_log::{self, RunLogConfig, RunLogSession};
 use crate::stats::{self, GrabReportStrategy, StatsSnapshot};
 
 #[derive(Debug, Clone, Serialize)]
@@ -176,7 +177,7 @@ pub fn spawn_exchange_worker(
             AccountCredentials {
                 login_name: login_name.clone(),
                 user_id: user_id.clone(),
-                ses_id,
+                ses_id: ses_id.clone(),
                 exchange_id: exchange_id.clone(),
             },
             engine_config,
@@ -191,10 +192,36 @@ pub fn spawn_exchange_worker(
 
         if let Some(engine) = engine {
             let account_key = if user_id.trim().is_empty() {
-                login_name
+                login_name.clone()
             } else {
-                user_id
+                user_id.clone()
             };
+            let target_server_time = Local
+                .timestamp_millis_opt(target_server_ms)
+                .single()
+                .map(|value| {
+                    (
+                        value.to_rfc3339_opts(SecondsFormat::Millis, false),
+                        target_server_ms,
+                    )
+                });
+            let base_client_id = {
+                let cfg = state.config.read().await;
+                cfg.client_id.clone()
+            };
+            let run_log_config = RunLogConfig {
+                exchange_id: exchange_id.clone(),
+                run_count: effective_run_count,
+                interval_ms,
+                wave_mode: wave_mode.as_str().to_string(),
+            };
+            let mut run_log_session = RunLogSession::start(
+                run_log::new_run_id(),
+                run_log_config,
+                target_server_time,
+                Some(base_client_id),
+                &[login_name.clone(), user_id.clone(), ses_id.clone()],
+            );
             let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
             let app_events = app.clone();
             let owner_events = owner.clone();
@@ -205,6 +232,7 @@ pub fn spawn_exchange_worker(
                 while let Some(event) = event_receiver.recv().await {
                     match event {
                         EngineEvent::ShotFinished(diagnostic) => {
+                            run_log_session.record_shot(&diagnostic);
                             let structured =
                                 serde_json::to_string(&diagnostic).unwrap_or_else(|_| format!("{diagnostic:?}"));
                             emit_log(
@@ -214,6 +242,14 @@ pub fn spawn_exchange_worker(
                             );
                         }
                         EngineEvent::Success(success) => {
+                            run_log_session.record_event(
+                                "info",
+                                "success",
+                                &format!(
+                                    "抢到票了！request_id={} shot_index={}",
+                                    success.request_id, success.shot_index
+                                ),
+                            );
                             emit_log(
                                 &app_events,
                                 &owner_events,
@@ -258,12 +294,16 @@ pub fn spawn_exchange_worker(
                         }
                         EngineEvent::CircuitOpened {
                             reason, message, ..
-                        } => emit_log(
-                            &app_events,
-                            &owner_events,
-                            &format!("熔断触发 {reason:?}: {message}"),
-                        ),
+                        } => {
+                            run_log_session.record_circuit_open(&reason, &message);
+                            emit_log(
+                                &app_events,
+                                &owner_events,
+                                &format!("熔断触发 {reason:?}: {message}"),
+                            );
+                        }
                         EngineEvent::Log(log) => {
+                            run_log_session.record_engine_log(&log);
                             let message = if log.level == "info" {
                                 log.message
                             } else {
@@ -273,6 +313,7 @@ pub fn spawn_exchange_worker(
                         }
                     }
                 }
+                run_log_session
             });
 
             let stop_token = engine.cancellation_token();
@@ -290,20 +331,35 @@ pub fn spawn_exchange_worker(
                     }
                 }
             };
-            let _ = event_task.await;
+            let run_log_session = event_task.await.ok();
             match run_result {
-                Ok(summary) => emit_log(
-                    &app,
-                    &owner,
-                    &format!(
-                        "引擎执行完成：排班 {}，实发 {}，取消 {}，成功 {}，熔断={:?}",
-                        summary.planned_shots,
-                        summary.sent_shots,
-                        summary.cancelled_shots,
-                        summary.success_count,
-                        summary.breaker_reason
-                    ),
-                ),
+                Ok(summary) => {
+                    if let Some(session) = run_log_session {
+                        let record = session.finish(&summary);
+                        match run_log::save_run_log_record(&record) {
+                            Ok(_) => {
+                                let summary_view =
+                                    run_log::RunLogSummaryView::from_record(&record, None);
+                                let _ = app.emit("run-log-updated", summary_view);
+                            }
+                            Err(error) => {
+                                emit_log(&app, &owner, &format!("保存运行日志失败: {error}"));
+                            }
+                        }
+                    }
+                    emit_log(
+                        &app,
+                        &owner,
+                        &format!(
+                            "引擎执行完成：排班 {}，实发 {}，取消 {}，成功 {}，熔断={:?}",
+                            summary.planned_shots,
+                            summary.sent_shots,
+                            summary.cancelled_shots,
+                            summary.success_count,
+                            summary.breaker_reason
+                        ),
+                    );
+                }
                 Err(error) => emit_log(&app, &owner, &format!("抢券引擎执行失败: {error}")),
             }
         }
