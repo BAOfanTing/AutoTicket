@@ -14,6 +14,8 @@ const PATH_ONLINE = '/api/v1/online'
 const PATH_GRAB = '/api/v1/grab'
 const PATH_STATS = '/api/v1/stats'
 const TIMEOUT = 3000 // ms
+// 匿名平台标识：小程序端固定 miniapp（桌面 exe 为 desktop，Android APK 为 android）
+export const REPORT_PLATFORM = 'miniapp'
 
 let _apiBase = DEFAULT_API_BASE
 let _clientId = ''
@@ -110,7 +112,8 @@ export async function reportOnline(action = 'open', accountKey = '') {
   _ensureReady()
   const data = await _request('POST', PATH_ONLINE, {
     client_id: getScopedClientId(accountKey),
-    action
+    action,
+    platform: REPORT_PLATFORM
   })
   return data ? data.online : null
 }
@@ -120,7 +123,8 @@ export async function reportOffline(accountKey = '') {
   _ensureReady()
   await _request('POST', PATH_ONLINE, {
     client_id: getScopedClientId(accountKey),
-    action: 'close'
+    action: 'close',
+    platform: REPORT_PLATFORM
   })
 }
 
@@ -139,7 +143,8 @@ export async function reportGrab(exchangeId, accountKey = '', requestId = '', st
   const payload = {
     client_id: getScopedClientId(accountKey),
     exchange_id: String(exchangeId),
-    request_id: id
+    request_id: id,
+    platform: REPORT_PLATFORM
   }
   // 仅透传策略字段（可选，老服务端忽略）；不携带任何账号身份信息
   const strategyFields = ['wave_mode', 'run_count', 'interval_ms', 'advance_ms', 'shot_index', 'rtt_ms']

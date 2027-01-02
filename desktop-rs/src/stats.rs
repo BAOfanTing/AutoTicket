@@ -11,6 +11,13 @@ const PATH_ONLINE: &str = "/api/v1/online";
 const PATH_GRAB: &str = "/api/v1/grab";
 const PATH_STATS: &str = "/api/v1/stats";
 
+/// Anonymous platform tag sent with stats reports. Android APK builds use
+/// "android"; desktop exe builds use "desktop". Never contains identity data.
+#[cfg(target_os = "android")]
+pub const REPORT_PLATFORM: &str = "android";
+#[cfg(not(target_os = "android"))]
+pub const REPORT_PLATFORM: &str = "desktop";
+
 const TIMEOUT_SECS: u64 = 3;
 const CLOSE_TIMEOUT_SECS: u64 = 1;
 const RETRY_DELAYS_SECS: &[u64] = &[1, 3, 5];
@@ -79,6 +86,16 @@ async fn request_data(
     None
 }
 
+/// Builds the `/api/v1/online` payload. `platform` is an anonymous client
+/// type tag (`desktop` / `android`); old servers can ignore it.
+pub fn build_online_payload(base_client_id: &str, action: &str, account_key: &str) -> Value {
+    json!({
+        "client_id": get_scoped_client_id(base_client_id, account_key),
+        "action": action,
+        "platform": REPORT_PLATFORM,
+    })
+}
+
 pub async fn report_online(
     client: &Client,
     api_base: &str,
@@ -91,13 +108,12 @@ pub async fn report_online(
     } else {
         TIMEOUT_SECS
     };
-    let scoped = get_scoped_client_id(base_client_id, account_key);
     let data = request_data(
         client,
         api_base,
         reqwest::Method::POST,
         PATH_ONLINE,
-        Some(json!({ "client_id": scoped, "action": action })),
+        Some(build_online_payload(base_client_id, action, account_key)),
         timeout,
     )
     .await?;
@@ -139,6 +155,7 @@ pub fn build_grab_payload(
         "client_id": scoped,
         "exchange_id": exchange_id,
         "request_id": request_id,
+        "platform": REPORT_PLATFORM,
     });
     if let (Some(map), Some(strategy)) = (payload.as_object_mut(), strategy) {
         if !strategy.wave_mode.trim().is_empty() {
@@ -282,6 +299,40 @@ mod tests {
     }
 
     #[test]
+    fn test_online_and_grab_payloads_include_platform_and_denomination() {
+        if cfg!(target_os = "android") {
+            assert_eq!(REPORT_PLATFORM, "android");
+        } else {
+            assert_eq!(REPORT_PLATFORM, "desktop");
+        }
+
+        let open = build_online_payload(
+            "abcdef1234567890abcdef1234567890",
+            "open",
+            "account-a",
+        );
+        assert_eq!(open["platform"], REPORT_PLATFORM);
+        assert_eq!(open["action"], "open");
+        assert_eq!(
+            open["client_id"],
+            "abcdef1234567890abcdef1234567890-account-a"
+        );
+        let close = build_online_payload("base", "close", "");
+        assert_eq!(close["platform"], REPORT_PLATFORM);
+        assert_eq!(close["action"], "close");
+        assert_eq!(close["client_id"], "base");
+
+        for exchange_id in ["9", "10", "11"] {
+            let grab = build_grab_payload("base", exchange_id, "", "g-test", None);
+            assert_eq!(grab["platform"], REPORT_PLATFORM);
+            assert_eq!(grab["exchange_id"], exchange_id);
+            for forbidden in ["login_name", "user_id", "ses_id", "phone", "name"] {
+                assert!(grab.get(forbidden).is_none(), "unexpected field {forbidden}");
+            }
+        }
+    }
+
+    #[test]
     fn test_grab_payload_includes_optional_strategy_fields_without_identity() {
         let strategy = GrabReportStrategy {
             wave_mode: "optimized".to_string(),
@@ -300,6 +351,7 @@ mod tests {
         );
         assert_eq!(payload["exchange_id"], "10");
         assert_eq!(payload["request_id"], "g-123");
+        assert_eq!(payload["platform"], REPORT_PLATFORM);
         assert_eq!(payload["wave_mode"], "optimized");
         assert_eq!(payload["run_count"], 10);
         assert_eq!(payload["interval_ms"], 100);

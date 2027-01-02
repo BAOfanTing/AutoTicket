@@ -435,17 +435,18 @@ test('标准固定间隔与 RTT 单程提前量补偿（50ms 硬下限）', () =
   assert.deepEqual(plan.map((item) => item.offsetMs), [-70, 30, 130, 230])
 })
 
-test('statsService.reportGrab 透传可选策略字段并过滤身份信息', async () => {
+test('statsService 上报带平台标识、面额 exchange_id，并透传策略过滤身份信息', async () => {
   const requests = []
   globalThis.uni = {
     getStorageSync: () => ({}),
     setStorageSync: () => {},
     request: (options) => {
       requests.push(options)
-      options.success({ data: { code: 0, data: {} } })
+      options.success({ data: { code: 0, data: { online: 3 } } })
     }
   }
-  const { reportGrab } = await import('../src/services/statsService.js')
+  const { reportGrab, reportOnline, reportOffline, REPORT_PLATFORM } = await import('../src/services/statsService.js')
+  assert.equal(REPORT_PLATFORM, 'miniapp')
   await reportGrab('10', 'account-key', 'g-123', {
     wave_mode: 'optimized',
     run_count: 10,
@@ -457,10 +458,14 @@ test('statsService.reportGrab 透传可选策略字段并过滤身份信息', as
     user_id: 'user-1',
     ses_id: 'ses-1'
   })
-  assert.equal(requests.length, 1)
+  await reportOnline('open', 'account-key')
+  await reportOffline('account-key')
+  assert.equal(requests.length, 3)
+
   const payload = requests[0].data
   assert.equal(payload.exchange_id, '10')
   assert.equal(payload.request_id, 'g-123')
+  assert.equal(payload.platform, 'miniapp')
   assert.equal(payload.wave_mode, 'optimized')
   assert.equal(payload.run_count, 10)
   assert.equal(payload.interval_ms, 100)
@@ -470,4 +475,18 @@ test('statsService.reportGrab 透传可选策略字段并过滤身份信息', as
   assert.equal(payload.login_name, undefined)
   assert.equal(payload.user_id, undefined)
   assert.equal(payload.ses_id, undefined)
+
+  assert.equal(requests[1].data.action, 'open')
+  assert.equal(requests[1].data.platform, 'miniapp')
+  assert.equal(requests[1].data.exchange_id, undefined)
+  assert.equal(requests[2].data.action, 'close')
+  assert.equal(requests[2].data.platform, 'miniapp')
+
+  // 三种面额均原样携带 exchange_id，服务端可按 by_type 细分
+  for (const exchangeId of ['9', '10', '11']) {
+    await reportGrab(exchangeId, '', `g-${exchangeId}`)
+    const el = requests[requests.length - 1].data
+    assert.equal(el.exchange_id, exchangeId)
+    assert.equal(el.platform, 'miniapp')
+  }
 })
